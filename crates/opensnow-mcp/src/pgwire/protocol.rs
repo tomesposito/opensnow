@@ -62,7 +62,7 @@ impl From<ControlError> for Error {
             ControlError::AccessDenied(_) => "42501",
             ControlError::InvalidInput(_) => "42601",
             ControlError::CostCapExceeded => "53400",
-            ControlError::NotFound => "42P01",
+            ControlError::NotFound | ControlError::MetricNotFound(_) => "42P01",
             _ => "58000",
         };
         Self::new(code, error.to_string())

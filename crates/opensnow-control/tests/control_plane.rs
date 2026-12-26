@@ -450,3 +450,79 @@ async fn tenants_survive_a_hosted_restart() -> TestResult {
     assert!(!plane2.is_registered(&c.tenant.id).await);
     fx.teardown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definitions_follow_tenant_role_scope_and_version_across_restart() -> TestResult {
+    let Some(fx) = setup("defs").await? else { return Ok(()); };
+    let plane = &fx.plane;
+    let a = plane.provision_tenant("alpha", "tom", "admin-password", None, None).await?;
+    let b = plane.provision_tenant("bravo", "bob", "other-password", None, None).await?;
+    let member = plane.create_user(&a.tenant.id, "ana", "member-password", Role::Member).await?;
+    let write = plane.issue_token(&a.tenant.id, &member.id, vec![TokenScope::Write], None).await?.token;
+    let read = plane.sign_in("alpha", "tom", "admin-password").await?.token;
+    let text = "name: total\nkind: metric\nmeaning: Count events\nsql:\n  SELECT COUNT(*) AS n FROM events";
+    let sql = "SELECT * FROM metrics.total";
+    for bad in ["bad text", "name: x-1\nkind: term\nmeaning: broken", "name: wrong\nkind: unknown\nmeaning: test"] {
+        assert!(plane.save_definition(&write, None, bad).await.is_err());
+    }
+    for bad in ["SELECT 1; SELECT 2", "UPDATE events SET id=0", "SELECT * FROM other.events",
+                "SELECT * FROM metrics.total", "SELECT * FROM events()"] {
+        assert!(plane.save_definition(&write, None, &format!("name: bad\nkind: metric\nmeaning: Test\nsql:\n  {bad}")).await.is_err());
+    }
+    assert!(matches!(plane.save_definition(&read, None, text).await, Err(ControlError::AccessDenied(_))));
+    assert!(plane.list_definitions(&read).await?.is_empty());
+    let first = plane.save_definition(&write, None, text).await?;
+    assert_eq!(first.version, 1);
+    assert_eq!(first.status, "draft");
+    assert_eq!(first.created_by.as_deref(), Some("ana"));
+    assert!(plane.save_definition(&write, None, text).await.is_err());
+    assert_eq!(plane.get_definition(&read, "total").await?.definition_text, text);
+    assert!(plane.list_definitions(&b.token).await?.is_empty());
+    assert!(matches!(plane.save_definition(&b.token, Some(&first.id), text).await, Err(ControlError::NotFound)));
+    assert!(matches!(plane.get_definition(&b.token, "total").await, Err(ControlError::NotFound)));
+    assert!(matches!(plane.certify_definition(&b.token, "total", "governed").await, Err(ControlError::NotFound)));
+    assert!(matches!(plane.delete_definition(&b.token, "total").await, Err(ControlError::NotFound)));
+    let missing = plane.execute_authenticated(&b.token, sql).await.unwrap_err();
+    assert_eq!(missing.to_string(), "metric total not found");
+    assert!(plane.cost_records(&b.token).await?.is_empty());
+    for token in [&read, &write] {
+        for status in ["governed", "draft"] {
+            assert!(matches!(plane.certify_definition(token, "total", status).await, Err(ControlError::AccessDenied(_))));
+        }
+    }
+    plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
+    let draft = plane.execute_authenticated(&read, sql).await?;
+    assert_eq!(draft.definitions_used, vec![first.reference()]);
+    let cert = plane.certify_definition(&a.token, "total", "governed").await?;
+    assert_eq!(cert.certified_by.as_deref(), Some("tom"));
+    assert!(cert.certified_at.is_some());
+    assert!(matches!(plane.delete_definition(&write, "total").await, Err(ControlError::AccessDenied(_))));
+    assert!(plane.save_definition(&write, Some(&cert.id), "invalid").await.is_err());
+    let restarted = fresh_plane(&fx).await?;
+    restarted.store().ensure_schema().await?;
+    let run = restarted.execute_authenticated(&read, sql).await?;
+    assert_eq!(run.definitions_used, vec![cert.reference()]);
+    let records = restarted.cost_records(&read).await?;
+    assert_eq!(records.len(), 3);
+    assert!(records[0].metric_refs.is_empty());
+    assert_eq!(records[1].metric_refs, draft.definitions_used);
+    assert_eq!(records[2].metric_refs, run.definitions_used);
+    assert!(records[2].sql.as_deref().unwrap().contains(&format!("ice.{}.events", a.tenant.namespace)));
+    assert!(!records[2].sql.as_deref().unwrap().contains("metrics.total"));
+    let edited = restarted.save_definition(&write, Some(&first.id), text).await?;
+    assert_eq!(edited.version, 2);
+    assert_eq!(edited.status, "draft");
+    assert!(edited.certified_by.is_none() && edited.certified_at.is_none());
+    assert!(restarted.delete_definition(&read, "total").await.is_err());
+    restarted.delete_definition(&write, "total").await?;
+    restarted.save_definition(&write, None, "name: refund\nkind: term\nmeaning: Returned funds").await?;
+    let err = restarted.execute_authenticated(&read, "select * from metrics.refund").await.unwrap_err();
+    assert!(err.to_string().contains("refund is a term"));
+    restarted.certify_definition(&a.token, "refund", "governed").await?;
+    let decert = restarted.certify_definition(&a.token, "refund", "draft").await?;
+    assert!(decert.certified_at.is_none() && decert.certified_by.is_none());
+    restarted.certify_definition(&a.token, "refund", "governed").await?;
+    restarted.delete_definition(&a.token, "refund").await?;
+    assert_eq!(restarted.cost_records(&read).await?.len(), 3);
+    fx.teardown().await
+}

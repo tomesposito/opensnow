@@ -413,3 +413,78 @@ async fn local_analytics_uses_catalog_metadata_after_reopen() -> TestResult {
     assert_eq!(detail["tiles"][0]["latest_result"], result);
     Ok(())
 }
+
+const PAYROLL: &str = "name: payroll\nkind: metric\nmeaning: Salaries by department\nsql:\n  SELECT dept, SUM(salary) AS total FROM items GROUP BY dept";
+const PAYROLL_QUERY: &str = "SELECT * FROM metrics.payroll ORDER BY dept";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definition_mcp_parity_and_single_receipt() -> TestResult {
+    let Some(fx) = setup("defs").await? else { return Ok(()); };
+    let admin = fx.plane.provision_tenant("agency", "tom", "test-password", None, None).await?;
+    let hosted = McpServer::hosted(fx.plane.clone());
+    let temp = tempfile::tempdir()?;
+    let local = McpServer::local(LocalDb::open(temp.path(), None).await?);
+    let mut results = vec![];
+    for (server, auth) in [(&hosted, Some(admin.token.as_str())), (&local, None)] {
+        let tools = rpc(server, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), auth).await;
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
+        for sql in [CREATE, INSERT] {
+            let out = call(server, "execute_write", json!({"sql": sql}), auth).await;
+            assert_eq!(out["definitions_used"], json!([]), "{out}");
+        }
+        let d = call(server, "set_definition", json!({"definition_text": PAYROLL}), auth).await;
+        assert_eq!(d["status"], "draft", "{d}");
+        let list = call(server, "list_definitions", json!({}), auth).await;
+        assert_eq!(list, json!([{"name":"payroll","kind":"metric","meaning":"Salaries by department","status":"draft","version":1}]));
+        let draft = call(server, "query", json!({"sql": PAYROLL_QUERY}), auth).await;
+        assert_eq!(draft["definitions_used"], json!([{"name":"payroll","status":"draft","version":1}]), "{draft}");
+        let cert = call(server, "certify_definition", json!({"name":"payroll","status":"governed"}), auth).await;
+        assert_eq!(cert["status"], "governed", "{cert}");
+        let saved = call(server, "get_definition", json!({"name":"payroll"}), auth).await;
+        assert_eq!(saved["definition_text"], PAYROLL);
+        assert!(saved["certified_at"].is_string());
+        let run = call(server, "query", json!({"sql": PAYROLL_QUERY}), auth).await;
+        assert_eq!(run["definitions_used"], json!([{"name":"payroll","status":"governed","version":1}]));
+        assert_eq!(run["rows"], json!([["eng","190"],["sales","80"]]));
+        results.push(run["rows"].clone());
+        let insert = call(server, "execute_write", json!({"sql": "INSERT INTO items SELECT total, dept, dept, total FROM metrics.payroll"}), auth).await;
+        assert_eq!(insert["definitions_used"], run["definitions_used"], "{insert}");
+        let history = call(server, "cost_records", json!({}), auth).await;
+        let records = history["records"].as_array().unwrap();
+        assert_eq!(records.len(), 5);
+        for (record, result) in records[2..].iter().zip([draft, run, insert]) {
+            assert_eq!(record["metric_refs"], result["definitions_used"]);
+            assert_eq!(record["seq"], result["outcome"]["cost_record_seq"]);
+            assert!(!record["sql"].as_str().unwrap().contains("metrics.payroll"));
+        }
+    }
+    assert_eq!(results[0], results[1]);
+    fx.teardown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_definitions_survive_reopen_and_invalid_saves() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let db = LocalDb::open(temp.path(), None).await?;
+    for bad in ["invalid", "name: x\nkind: metric\nmeaning: bad\nsql:\n  drop table x",
+                "name: x\nkind: metric\nmeaning: bad\nsql:\n  select * from metrics.x"] {
+        assert!(db.save_definition(None, bad).await.is_err());
+    }
+    assert!(db.list_definitions().await?.is_empty());
+    let first = db.save_definition(None, PAYROLL).await?;
+    db.certify_definition("payroll", "governed").await?;
+    drop(db);
+    let db = LocalDb::open(temp.path(), None).await?;
+    assert_eq!(db.get_definition("payroll").await?.status, "governed");
+    assert!(db.export_definitions().await?.contains(PAYROLL));
+    assert!(db.save_definition(Some(&first.id), "invalid").await.is_err());
+    let edited = db.save_definition(Some(&first.id), PAYROLL).await?;
+    assert_eq!(edited.version, 2);
+    assert_eq!(edited.status, "draft");
+    assert!(edited.certified_at.is_none());
+    assert!(db.execute(PAYROLL_QUERY).await.is_err());
+    assert_eq!(db.cost_records().await?[0].metric_refs, vec![edited.reference()]);
+    db.delete_definition("payroll").await?;
+    assert!(db.list_definitions().await?.is_empty());
+    Ok(())
+}

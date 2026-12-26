@@ -52,6 +52,10 @@ fn tool_defs() -> Value {
         {"name": "sample_rows", "description": "Read up to limit sample rows from one table (default 10, max 100).", "inputSchema": {"type": "object", "properties": {"table": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["table"]}},
         {"name": "query", "description": "Run one read-only SQL statement. Write statements are refused; use execute_write.", "inputSchema": sql},
         {"name": "execute_write", "description": "Run one write statement (create, insert, update, delete, merge, drop). Hosted: needs a write-scope token.", "inputSchema": sql},
+        {"name": "list_definitions", "description": "List shared metrics and terms, with meaning, version and certification status.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "get_definition", "description": "Read the full definition text and certification stamp. Query a metric with FROM metrics.<name>.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+        {"name": "set_definition", "description": "Save a draft with name:, kind: (term or metric), meaning: and, for metrics, sql: followed by one read-only SELECT on unqualified tables. Supply id to edit. Requires write scope.", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "definition_text": {"type": "string"}}, "required": ["definition_text"]}},
+        {"name": "certify_definition", "description": "Certify a definition or return it to draft. Hosted: requires an admin with write scope.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "status": {"type": "string", "enum": ["governed", "draft"]}}, "required": ["name", "status"]}},
         {"name": "get_chart_spec", "description": "Read a worksheet's Vega-Lite v5 chart.", "inputSchema": worksheet},
         {"name": "set_chart_spec", "description": "Set a worksheet's Vega-Lite v5 chart or clear it with null. Hosted: requires write scope.", "inputSchema": {"type": "object", "properties": {"worksheet_id": {"type": "string"}, "chart_spec": {"type": ["object", "null"]}}, "required": ["worksheet_id", "chart_spec"]}},
         {"name": "list_dashboards", "description": "List the caller's dashboards.", "inputSchema": {"type": "object", "properties": {}}},
@@ -75,16 +79,7 @@ impl McpServer {
     }
 
     async fn execute(&self, auth: Option<&str>, sql: &str, want: Access) -> Result<Value, BoxError> {
-        // Classify first with the same guard both modes share, so the
-        // read/write tool split holds before any token is spent.
-        let access = match &self.mode {
-            Mode::Local(db) => db.classify(sql)?,
-            // The hosted guard needs the caller's real namespace, which
-            // only execute_authenticated knows. Classification here is
-            // statement kind only; execute re-runs the full guard with
-            // the real namespace before anything runs.
-            Mode::Hosted(_) => classify_kind(sql)?,
-        };
+        let access = opensnow_control::service::classify_sql(sql)?;
         if access != want {
             return Err(match want {
                 Access::Read => "query takes read statements only; use execute_write for writes".into(),
@@ -186,6 +181,38 @@ impl McpServer {
             }
             "query" => self.execute(auth, args["sql"].as_str().ok_or("sql is required")?, Access::Read).await,
             "execute_write" => self.execute(auth, args["sql"].as_str().ok_or("sql is required")?, Access::Write).await,
+            "list_definitions" => {
+                let list = match &self.mode {
+                    Mode::Local(db) => db.list_definitions().await?,
+                    Mode::Hosted(plane) => plane.list_definitions(self.require_token(auth)?.unwrap()).await?,
+                };
+                Ok(Value::Array(list.iter().map(|d| json!({
+                    "name": d.name, "kind": d.kind, "meaning": d.meaning, "status": d.status, "version": d.version
+                })).collect()))
+            }
+            "get_definition" => {
+                let name = args["name"].as_str().ok_or("name is required")?;
+                Ok(json!(match &self.mode {
+                    Mode::Local(db) => db.get_definition(name).await?,
+                    Mode::Hosted(plane) => plane.get_definition(self.require_token(auth)?.unwrap(), name).await?,
+                }))
+            }
+            "set_definition" => {
+                let text = args["definition_text"].as_str().ok_or("definition_text is required")?;
+                let id = args["id"].as_str();
+                Ok(json!(match &self.mode {
+                    Mode::Local(db) => db.save_definition(id, text).await?,
+                    Mode::Hosted(plane) => plane.save_definition(self.require_token(auth)?.unwrap(), id, text).await?,
+                }))
+            }
+            "certify_definition" => {
+                let name = args["name"].as_str().ok_or("name is required")?;
+                let status = args["status"].as_str().ok_or("status is required")?;
+                Ok(json!(match &self.mode {
+                    Mode::Local(db) => db.certify_definition(name, status).await?,
+                    Mode::Hosted(plane) => plane.certify_definition(self.require_token(auth)?.unwrap(), name, status).await?,
+                }))
+            }
             "get_chart_spec" => {
                 let id = args["worksheet_id"].as_str().ok_or("worksheet_id is required")?;
                 let spec = match &self.mode {
@@ -292,25 +319,6 @@ impl McpServer {
             Ok(value) => Some(json!({"jsonrpc": "2.0", "id": id, "result": value}).to_string()),
             Err(e) => Some(error_reply(id, -32602, &e.to_string())),
         }
-    }
-}
-
-/// Statement kind only, mirroring the control guard's allowed set.
-fn classify_kind(sql: &str) -> Result<Access, BoxError> {
-    use sqlparser::{dialect::GenericDialect, parser::Parser};
-    if sql.contains("--") || sql.contains("/*") {
-        return Err("comments are not accepted".into());
-    }
-    let mut statements = Parser::parse_sql(&GenericDialect {}, sql).map_err(|e| -> BoxError { e.to_string().into() })?;
-    if statements.len() != 1 {
-        return Err("exactly one statement is required".into());
-    }
-    match statements.pop().unwrap() {
-        sqlparser::ast::Statement::Query(_) => Ok(Access::Read),
-        sqlparser::ast::Statement::Insert(_) | sqlparser::ast::Statement::CreateTable(_)
-        | sqlparser::ast::Statement::Drop { .. } | sqlparser::ast::Statement::Delete(_)
-        | sqlparser::ast::Statement::Update { .. } | sqlparser::ast::Statement::Merge { .. } => Ok(Access::Write),
-        _ => Err("statement type is not allowed".into()),
     }
 }
 

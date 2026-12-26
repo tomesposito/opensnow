@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use iceberg::NamespaceIdent;
 use iceberg_datafusion::IcebergCatalogProvider;
-use opensnow_control::{guard_sql, uses_storage_writer, Access};
-use opensnow_engine::{CostRecord, EngineService, QueryResult, ResourceGroup, TenantCostSummary};
+use opensnow_control::{guard_sql, uses_storage_writer, Access, CostRecord, Definition, MetricRef, QueryResult};
+use opensnow_control::definitions::resolve_metrics;
+use opensnow_engine::{EngineService, ResourceGroup, TenantCostSummary};
 use opensnow_storage::{CatalogConfig, StorageCatalog};
 use tokio::sync::Mutex;
 
@@ -17,8 +18,13 @@ pub const LOCAL_NAMESPACE: &str = "local";
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+struct LocalEngine {
+    service: EngineService,
+    refs: std::collections::HashMap<u64, Vec<MetricRef>>,
+}
+
 pub struct LocalDb {
-    engine: Arc<Mutex<EngineService>>,
+    engine: Mutex<LocalEngine>,
     storage: Arc<StorageCatalog>,
     pub(crate) metadata: sqlx::SqlitePool,
     pub root: std::path::PathBuf,
@@ -67,30 +73,36 @@ impl LocalDb {
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );",
         ).execute(&metadata).await?;
-        Ok(Self { engine: Arc::new(Mutex::new(engine)), storage, metadata, root })
+        Ok(Self { engine: Mutex::new(LocalEngine { service: engine, refs: Default::default() }), storage, metadata, root })
     }
 
     /// Runs one statement through the hosted guard, so table names are
     /// qualified and statement rules match the authenticated path.
     pub async fn execute(&self, sql: &str) -> Result<QueryResult, BoxError> {
-        let (rewritten, _access) = guard_sql(LOCAL_NAMESPACE, sql).map_err(|e| -> BoxError { e.to_string().into() })?;
-        let engine = self.engine.lock().await;
-        if uses_storage_writer(&rewritten)? {
-            Ok(engine.execute_mutation(LOCAL_TENANT, &rewritten, async {
+        let (expanded, definitions) = resolve_metrics(sql, self.list_definitions()).await?;
+        let (rewritten, _) = guard_sql(LOCAL_NAMESPACE, &expanded)?;
+        let mut state = self.engine.lock().await;
+        let engine = &state.service;
+        let mut receipt = None;
+        let result = if uses_storage_writer(&rewritten)? {
+            engine.execute_mutation_with_record(LOCAL_TENANT, &rewritten, async {
                 self.storage.refresh().await?;
                 let provider = IcebergCatalogProvider::try_new(self.storage.catalog.clone()).await?;
                 self.storage.execute(&rewritten).await?;
                 engine.context(LOCAL_TENANT)?.register_catalog("ice", Arc::new(provider));
                 Ok(())
-            }).await?)
+            }, &mut receipt).await
         } else {
-            Ok(engine.execute(LOCAL_TENANT, &rewritten).await?)
+            engine.execute_with_record(LOCAL_TENANT, &rewritten, &mut receipt).await
+        };
+        if let Some(record) = receipt.filter(|_| !definitions.is_empty()) {
+            state.refs.insert(record.seq, definitions.iter().map(Definition::reference).collect());
         }
+        Ok(QueryResult::new(result?, definitions))
     }
 
     pub fn classify(&self, sql: &str) -> Result<Access, BoxError> {
-        let (_rewritten, access) = guard_sql(LOCAL_NAMESPACE, sql).map_err(|e| -> BoxError { e.to_string().into() })?;
-        Ok(access)
+        Ok(opensnow_control::service::classify_sql(sql)?)
     }
 
     pub async fn list_tables(&self) -> Result<Vec<String>, BoxError> {
@@ -113,12 +125,14 @@ impl LocalDb {
 
     pub async fn cost_records(&self) -> Result<Vec<CostRecord>, BoxError> {
         let engine = self.engine.lock().await;
-        Ok(engine.cost_records(LOCAL_TENANT)?)
+        Ok(engine.service.cost_records(LOCAL_TENANT)?.into_iter().map(|record| CostRecord {
+            metric_refs: engine.refs.get(&record.seq).cloned().unwrap_or_default(), record,
+        }).collect())
     }
 
     pub async fn cost_summary(&self) -> Result<TenantCostSummary, BoxError> {
         let engine = self.engine.lock().await;
-        Ok(engine.cost_summary(LOCAL_TENANT)?)
+        Ok(engine.service.cost_summary(LOCAL_TENANT)?)
     }
 }
 

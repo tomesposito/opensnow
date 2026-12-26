@@ -39,7 +39,7 @@ fn status_for(error: &ControlError) -> u16 {
         ControlError::AccessDenied(_) | ControlError::CostCapExceeded => 403,
         ControlError::DuplicateTenant | ControlError::DuplicateUser => 409,
         ControlError::InvalidInput(_) => 400,
-        ControlError::NotFound => 404,
+        ControlError::NotFound | ControlError::MetricNotFound(_) => 404,
         _ => 500,
     }
 }
@@ -171,9 +171,17 @@ async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String
         ("POST", "/api/execute") => {
             let Some(token) = bearer(headers) else { return auth_failed(); };
             let Some(sql) = json_body["sql"].as_str() else { return json_response(400, json!({"error": "sql is required"})); };
-            match server.plane.execute_authenticated(token, sql).await {
-                Ok(result) => json_response(200, query_result_to_json(&result)),
-                Err(e) => error_response(&e),
+            let mut record = None;
+            match server.plane.execute_authenticated_with_record(token, sql, &mut record).await {
+                Ok(result) => {
+                    let mut data = query_result_to_json(&result);
+                    data["definitions"] = json!(result.definitions);
+                    json_response(200, data)
+                }
+                Err(ControlError::AuthFailed) => auth_failed(),
+                Err(e) => json_response(status_for(&e), json!({
+                    "error": e.to_string(), "cost_record": record.as_ref().map(record_to_json)
+                })),
             }
         }
         ("GET", "/api/tables") => {
@@ -217,6 +225,62 @@ async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String
                 }
             }
             json_response(200, json!({"matches": matches}))
+        }
+        ("GET", "/api/definitions") => {
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            match server.plane.list_definitions(token).await {
+                Ok(definitions) => json_response(200, json!({"definitions": definitions})),
+                Err(e) => error_response(&e),
+            }
+        }
+        ("GET", "/api/definitions/export") => {
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            match server.plane.export_definitions(token).await {
+                Ok(body) => Response { status: 200, content_type: "text/plain; charset=utf-8", body },
+                Err(e) => error_response(&e),
+            }
+        }
+        ("GET", path) if path.starts_with("/api/definitions/") => {
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            // The encoded first letter disambiguates a definition named "export".
+            let name = match &path["/api/definitions/".len()..] {
+                "%65xport" => "export",
+                other => other,
+            };
+            match server.plane.get_definition(token, name).await {
+                Ok(definition) => json_response(200, json!(definition)),
+                Err(e) => error_response(&e),
+            }
+        }
+        ("POST", "/api/definitions") => {
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            let Some(text) = json_body["definition_text"].as_str() else {
+                return json_response(400, json!({"error": "definition_text is required"}));
+            };
+            match server.plane.save_definition(token, json_body["id"].as_str(), text).await {
+                Ok(definition) => json_response(200, json!(definition)),
+                Err(e) => error_response(&e),
+            }
+        }
+        ("POST", "/api/definitions/certify") => {
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            let (Some(name), Some(status)) = (json_body["name"].as_str(), json_body["status"].as_str()) else {
+                return json_response(400, json!({"error": "name and status are required"}));
+            };
+            match server.plane.certify_definition(token, name, status).await {
+                Ok(definition) => json_response(200, json!(definition)),
+                Err(e) => error_response(&e),
+            }
+        }
+        ("POST", "/api/definitions/delete") => {
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            let Some(name) = json_body["name"].as_str() else {
+                return json_response(400, json!({"error": "name is required"}));
+            };
+            match server.plane.delete_definition(token, name).await {
+                Ok(()) => json_response(200, json!({"deleted": name})),
+                Err(e) => error_response(&e),
+            }
         }
         ("GET", "/api/worksheets") => {
             let Some(token) = bearer(headers) else { return auth_failed(); };
@@ -329,7 +393,7 @@ async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String
             let Some(token) = bearer(headers) else { return auth_failed(); };
             match server.plane.authenticate_token(token).await {
                 Ok(p) => json_response(200, json!({"tenant_name": p.tenant_name,
-                    "namespace": p.namespace, "login": p.login,
+                    "namespace": p.namespace, "login": p.login, "role": p.role.as_str(),
                     "scopes": p.scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>() })),
                 Err(e) => error_response(&e),
             }

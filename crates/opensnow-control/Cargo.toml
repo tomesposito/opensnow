@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arrow.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 sqlx.workspace = true
 uuid.workspace = true
@@ -24,4 +25,3 @@ serde_json.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 tempfile.workspace = true
-arrow.workspace = true

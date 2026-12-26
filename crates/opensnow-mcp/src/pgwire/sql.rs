@@ -6,7 +6,7 @@ use std::ops::Range;
 use arrow::array::UInt64Array;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
-use opensnow_control::{guard_sql, ControlPlane, Principal};
+use opensnow_control::{definitions::guard_prepared_sql, ControlPlane, Principal};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, Statement, Value,
 };
@@ -102,7 +102,7 @@ impl Prepared {
             }
         }
         if classify(query, &tokens)?.is_none() {
-            guard_sql(&principal.namespace, &warehouse_sql(query)?)?;
+            guard_prepared_sql(&principal.namespace, &warehouse_sql(query)?)?;
         }
         Ok(Self {
             query: query.into(),

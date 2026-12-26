@@ -11,10 +11,10 @@ pub mod results;
 
 pub use local::LocalDb;
 pub use mcp::McpServer;
-pub use opensnow_engine::{CostRecord, TenantCostSummary};
+pub use opensnow_control::{CostRecord, TenantCostSummary};
 
 use arrow::record_batch::RecordBatch;
-use opensnow_engine::QueryResult;
+use opensnow_control::QueryResult;
 
 /// Runs a local-mode MCP smoke path in a temporary directory: open,
 /// create, insert, and query through the JSON-RPC handler. Used by
@@ -48,6 +48,7 @@ pub fn record_to_json(record: &CostRecord) -> serde_json::Value {
         "kind": record.kind.as_str(),
         "status": record.status.as_str(),
         "sql": record.sql,
+        "metric_refs": record.metric_refs,
         "service": record.service,
         "started_at_unix_ms": record.started_at_unix_ms,
         "elapsed_ms": record.elapsed.as_secs_f64() * 1000.0,
@@ -71,6 +72,7 @@ pub fn summary_to_json(summary: &TenantCostSummary) -> serde_json::Value {
 
 pub fn query_result_to_json(result: &QueryResult) -> serde_json::Value {
     let mut value = results::batches_to_json(&result.batches);
+    value["definitions_used"] = serde_json::json!(result.definitions_used);
     value["outcome"] = serde_json::json!({
         "rows_returned": result.outcome.rows_returned,
         "cost_units_charged": result.outcome.cost_units_charged,

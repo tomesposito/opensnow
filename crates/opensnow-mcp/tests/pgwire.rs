@@ -764,3 +764,39 @@ async fn stock_pg_driver() -> TestResult {
     assert_eq!(fixture.costs(&a).await, before + 1);
     fixture.finish().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_resolve_on_simple_and_prepared_execution() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture.listener(None).await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    let plane = &fixture.plane;
+    let text = "name: answer\nkind: metric\nmeaning: Answer\nsql:\n  SELECT 42 AS n";
+    let first = plane.save_definition(&tenant.token, None, text).await?;
+    let sql = "SELECT n FROM metrics.answer";
+    let result = client.query(sql).await?;
+    assert_eq!(texts(&result), ["42"]);
+    let mut parse = vec![0];
+    push_string(&mut parse, sql);
+    parse.extend(0u16.to_be_bytes());
+    client.send(b'P', &parse).await?;
+    client.send(b'H', &[]).await?;
+    client.until(b'1').await?;
+    plane.save_definition(&tenant.token, Some(&first.id), &text.replace("42", "43")).await?;
+    let second = plane.certify_definition(&tenant.token, "answer", "governed").await?;
+    client.send(b'B', &[0; 8]).await?;
+    client.send(b'D', b"P\0").await?;
+    client.send(b'E', &[0; 5]).await?;
+    client.send(b'S', &[]).await?;
+    let result = client.until(b'Z').await?;
+    assert_eq!(texts(&result), ["43"], "{result:?}");
+    let costs = plane.cost_records(&tenant.token).await?;
+    assert_eq!(costs.len(), 2);
+    assert_eq!(costs[0].metric_refs, vec![first.reference()]);
+    assert_eq!(costs[1].metric_refs, vec![second.reference()]);
+    assert!(costs[1].sql.as_ref().unwrap().contains("SELECT 43 AS n"));
+    fixture.finish().await
+}

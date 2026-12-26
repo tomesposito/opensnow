@@ -6,13 +6,15 @@ pub mod credentials;
 mod definition_store;
 pub mod definitions;
 pub use definitions::{validate_definition, Definition, MetricRef};
+mod execution;
+pub use execution::{CostRecord, QueryResult};
 pub mod service;
 pub mod store;
 pub mod types;
 
 pub use service::{guard_sql, uses_storage_writer, namespace_for_tenant, Access, ControlPlane};
 pub use store::ControlStore;
-pub use opensnow_engine::{CostRecord, CostRecordKind, CostRecordStatus, MeteringRates, TenantCostSummary};
+pub use opensnow_engine::{CostRecordKind, CostRecordStatus, MeteringRates, TenantCostSummary};
 pub use types::{
     ControlError, IssuedToken, Principal, ProvisionedTenant, Result, Role,
     TableColumn, TenantRecord, TenantStatus, TokenRecord, TokenScope, UserRecord,
