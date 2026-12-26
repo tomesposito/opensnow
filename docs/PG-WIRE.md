@@ -120,3 +120,10 @@ parameterized query using the OpenSight executor's array row mode and
 text result parser. The hosted integration test can also provision the
 fixture and run the script with `cargo test -p opensnow-mcp --test pgwire
 stock_pg_driver --offline --locked -- --ignored --nocapture`.
+
+## Shared metrics
+
+Simple and prepared queries can read `metrics.<name>`. The server
+resolves the current version when the statement runs. The normal
+PostgreSQL result shape stays unchanged. Read `metric_refs` on the
+[query cost record](METERING.md) to check the version and status.
