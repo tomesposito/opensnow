@@ -103,6 +103,7 @@ async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String
         ("GET", "/assets/vega.js") => Some(include_str!("../../../vendor/vega/vega.min.js")),
         ("GET", "/assets/vega-lite.js") => Some(include_str!("../../../vendor/vega/vega-lite.min.js")),
         ("GET", "/assets/vega-embed.js") => Some(include_str!("../../../vendor/vega/vega-embed.min.js")),
+        ("GET", "/assets/definitions.js") => Some(include_str!("definitions.js")),
         ("GET", "/assets/analytics.js") => Some(include_str!("analytics.js")),
         _ => None,
     };
