@@ -292,6 +292,9 @@ fn expand(sql: &str, definitions: Option<Vec<Definition>>) -> Result<(String, Ve
     if let ControlFlow::Break(error) = VisitMut::visit(&mut statement, &mut resolver) {
         return Err(error);
     }
+    if resolver.definitions.is_some() && resolver.used.is_empty() {
+        return Ok((sql.to_owned(), vec![]));
+    }
     Ok((statement.to_string(), resolver.used))
 }
 
@@ -308,8 +311,12 @@ pub async fn resolve_metrics(
 }
 
 pub fn guard_prepared_sql(namespace: &str, sql: &str) -> Result<()> {
-    let (shape, _) = expand(sql, None)?;
-    guard_sql(namespace, &shape)?;
+    if sql.to_ascii_lowercase().contains("metrics") {
+        let (shape, _) = expand(sql, None)?;
+        guard_sql(namespace, &shape)?;
+    } else {
+        guard_sql(namespace, sql)?;
+    }
     Ok(())
 }
 

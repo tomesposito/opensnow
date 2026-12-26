@@ -447,7 +447,7 @@ async fn definition_mcp_parity_and_single_receipt() -> TestResult {
         assert_eq!(run["definitions_used"], json!([{"name":"payroll","status":"governed","version":1}]));
         assert_eq!(run["rows"], json!([["eng","190"],["sales","80"]]));
         results.push(run["rows"].clone());
-        let insert = call(server, "execute_write", json!({"sql": "INSERT INTO items SELECT total, dept, dept, total FROM metrics.payroll"}), auth).await;
+        let insert = call(server, "execute_write", json!({"sql": "INSERT INTO items SELECT total AS id, dept AS name, dept, total AS salary FROM metrics.payroll"}), auth).await;
         assert_eq!(insert["definitions_used"], run["definitions_used"], "{insert}");
         let history = call(server, "cost_records", json!({}), auth).await;
         let records = history["records"].as_array().unwrap();
@@ -459,6 +459,20 @@ async fn definition_mcp_parity_and_single_receipt() -> TestResult {
         }
     }
     assert_eq!(results[0], results[1]);
+    let read = fx.plane.sign_in("agency", "tom", "test-password").await?.token;
+    let member = fx.plane.create_user(&admin.tenant.id, "ana", "member-password", opensnow_control::Role::Member).await?;
+    let write = fx.plane.issue_token(&admin.tenant.id, &member.id, vec![opensnow_control::TokenScope::Write], None).await?.token;
+    let saved = call(&hosted, "get_definition", json!({"name":"payroll"}), Some(&read)).await;
+    let edit = json!({"id":saved["id"], "definition_text":PAYROLL});
+    assert!(call_err(&hosted, "set_definition", edit.clone(), Some(&read)).await.contains("write"));
+    for token in [&read, &write] {
+        let args = json!({"name":"payroll", "status":"draft"});
+        assert!(!call_err(&hosted, "certify_definition", args, Some(token)).await.is_empty());
+    }
+    let updated = call(&hosted, "set_definition", edit, Some(&write)).await;
+    assert_eq!(updated["status"], "draft");
+    assert_eq!(updated["version"], 2);
+    assert!(call_err(&hosted, "certify_definition", json!({"name":"payroll","status":"governed"}), Some(&write)).await.contains("admin"));
     fx.teardown().await
 }
 

@@ -526,3 +526,40 @@ async fn definitions_follow_tenant_role_scope_and_version_across_restart() -> Te
     assert_eq!(restarted.cost_records(&read).await?.len(), 3);
     fx.teardown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metric_receipt_survives_cap_abort_and_store_retry() -> TestResult {
+    let Some(fx) = setup("metricreceipt").await? else { return Ok(()); };
+    let plane = &fx.plane;
+    let tenant = plane.provision_tenant("alpha", "tom", "admin-password", Some(1), None).await?;
+    let token = &tenant.token;
+    let text = "name: pair\nkind: metric\nmeaning: Two numbers\nsql:\n  SELECT 1 AS n UNION ALL SELECT 2 AS n";
+    let draft = plane.save_definition(token, None, text).await?;
+    let sql = "SELECT * FROM metrics.pair";
+    let mut receipt = None;
+    assert!(matches!(plane.execute_authenticated_with_record(token, sql, &mut receipt).await,
+                     Err(ControlError::CostCapExceeded)));
+    let aborted = receipt.unwrap();
+    assert_eq!(aborted.status, CostRecordStatus::CostCapExceeded);
+    assert_eq!(aborted.metric_refs, vec![draft.reference()]);
+    assert!(matches!(plane.execute_authenticated(token, sql).await, Err(ControlError::CostCapExceeded)));
+    assert_eq!(plane.cost_records(token).await?.len(), 1);
+
+    // Force the first sync of sequence 2 to fail. Editing between the
+    // execution and retry must not change which metric version is stored.
+    plane.update_cost_cap(&tenant.tenant.id, None).await?;
+    let cert = plane.certify_definition(token, "pair", "governed").await?;
+    let pool = plane.store().pool();
+    sqlx::query("ALTER TABLE query_cost_records ADD CONSTRAINT reject_new CHECK (seq < 2)").execute(pool).await?;
+    assert!(matches!(plane.execute_authenticated(token, sql).await, Err(ControlError::Database(_))));
+    plane.save_definition(token, Some(&draft.id), text).await?;
+    sqlx::query("ALTER TABLE query_cost_records DROP CONSTRAINT reject_new").execute(pool).await?;
+    for _ in 0..2 {
+        let stored = plane.cost_records(token).await?;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].metric_refs, vec![draft.reference()]);
+        assert_eq!(stored[1].metric_refs, vec![cert.reference()]);
+        assert_eq!(stored[1].status, CostRecordStatus::Completed);
+    }
+    fx.teardown().await
+}
