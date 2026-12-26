@@ -56,6 +56,24 @@ CREATE TABLE IF NOT EXISTS query_cost_records (
     UNIQUE (tenant_id, seq)
 );
 CREATE INDEX IF NOT EXISTS query_cost_tenant_idx ON query_cost_records (tenant_id, seq);
+ALTER TABLE query_cost_records ADD COLUMN IF NOT EXISTS metric_refs JSONB;
+CREATE TABLE IF NOT EXISTS definitions (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('metric','term')),
+    definition_text TEXT NOT NULL,
+    meaning TEXT NOT NULL,
+    sql_text TEXT,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','governed')),
+    version BIGINT NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL REFERENCES users(id),
+    certified_by TEXT REFERENCES users(id),
+    certified_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, name)
+);
 CREATE TABLE IF NOT EXISTS worksheets (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL REFERENCES tenants(id),

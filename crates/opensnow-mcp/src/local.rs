@@ -54,6 +54,14 @@ impl LocalDb {
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, sql_text TEXT NOT NULL, chart_spec TEXT, latest_tile_result TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );
+             CREATE TABLE IF NOT EXISTS opensnow_definitions (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL CHECK (kind IN ('metric','term')),
+                definition_text TEXT NOT NULL, meaning TEXT NOT NULL, sql_text TEXT,
+                status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','governed')),
+                version INTEGER NOT NULL DEFAULT 1, certified_at TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             );
              CREATE TABLE IF NOT EXISTS opensnow_dashboards (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, worksheet_ids TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

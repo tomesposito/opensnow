@@ -2,6 +2,7 @@
 //! See docs/MCP.md and issue #12 (slice 1.9).
 
 mod analytics;
+mod definitions;
 pub mod http;
 pub mod local;
 pub mod mcp;

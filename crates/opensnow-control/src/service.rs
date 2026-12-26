@@ -20,7 +20,7 @@ pub fn namespace_for_tenant(tenant_id: &str) -> String {
     format!("t{}", &compact[..compact.len().min(16)])
 }
 
-fn valid_ident(s: &str) -> bool {
+pub(crate) fn valid_ident(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63
         && s.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -34,6 +34,11 @@ pub enum Access { Read, Write }
 /// multi-statement input are rejected before parsing, and any table
 /// reference shape the AST rewrite cannot bind is rejected by it.
 pub fn guard_sql(namespace: &str, sql: &str) -> Result<(String, Access)> {
+    let (mut stmt, access) = parse_statement(sql)?;
+    Ok((qualify_statement(namespace, &mut stmt)?, access))
+}
+
+pub(crate) fn parse_statement(sql: &str) -> Result<(sqlparser::ast::Statement, Access)> {
     if sql.contains("--") || sql.contains("/*") { return Err(ControlError::AccessDenied("comments are not accepted".into())); }
     // Quoted identifiers are never inspected by the rewrite below and
     // the guard itself never emits them, so any double quote fails
@@ -43,7 +48,7 @@ pub fn guard_sql(namespace: &str, sql: &str) -> Result<(String, Access)> {
     let dialect = GenericDialect {};
     let mut statements = Parser::parse_sql(&dialect, sql).map_err(|e| ControlError::InvalidInput(e.to_string()))?;
     if statements.len() != 1 { return Err(ControlError::AccessDenied("exactly one statement is required".into())); }
-    let mut stmt = statements.pop().unwrap();
+    let stmt = statements.pop().unwrap();
     let access = match &stmt {
         sqlparser::ast::Statement::Query(_) => Access::Read,
         sqlparser::ast::Statement::Insert(_) | sqlparser::ast::Statement::CreateTable(_)
@@ -51,8 +56,7 @@ pub fn guard_sql(namespace: &str, sql: &str) -> Result<(String, Access)> {
         | sqlparser::ast::Statement::Update { .. } | sqlparser::ast::Statement::Merge { .. } => Access::Write,
         _ => return Err(ControlError::AccessDenied("statement type is not allowed".into())),
     };
-    let rewritten = qualify_statement(namespace, &mut stmt)?;
-    Ok((rewritten, access))
+    Ok((stmt, access))
 }
 
 /// Classifies guarded SQL using the same parser as the guard and writer.
@@ -142,7 +146,7 @@ impl VisitorMut for TableQualifier<'_> {
         let mut parts: Vec<String> = Vec::with_capacity(relation.0.len());
         for part in &relation.0 {
             match part {
-                ObjectNamePart::Identifier(ident) => parts.push(ident.value.clone()),
+                ObjectNamePart::Identifier(ident) if ident.quote_style.is_none() => parts.push(ident.value.clone()),
                 _ => return self.fail("table reference shape is not accepted".into()),
             }
         }

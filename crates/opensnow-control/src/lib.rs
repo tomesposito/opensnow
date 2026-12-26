@@ -3,6 +3,9 @@
 
 pub mod analytics;
 pub mod credentials;
+mod definition_store;
+pub mod definitions;
+pub use definitions::{validate_definition, Definition, MetricRef};
 pub mod service;
 pub mod store;
 pub mod types;
