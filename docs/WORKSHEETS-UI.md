@@ -25,11 +25,8 @@ The browser holds the caller's token in sessionStorage only.
 6. Worksheet, results. Grid, row count, elapsed, bytes, vCPU-seconds,
    and the exact cost in dollars from the query's own cost record.
    Download CSV is built in the browser from the grid.
-7. Worksheet, error. The error in plain text. The UI re-reads the
-   cost records after a failure: if a new record appeared, its cost
-   line is shown, because failed queries are still metered. If none
-   appeared, the panel says the query was not executed and no cost
-   was recorded, which is the pre-execution rejection case.
+7. Worksheet, error. The UI shows the cost from the failed request’s
+   receipt. A query rejected before execution has no cost record.
 8. Cost cap. A cost cap failure renders as its own amber cap state,
    distinct from the red error panel. The editor stays readable.
 9. History. The tenant's query history from the cost records (Q3):
@@ -58,7 +55,7 @@ New HTTP routes, all on the existing transport:
   read-scope token with the default 24 hour expiry and returns it
   once. The browser then holds the same revocable, expiring
   credential as any API caller. Every failure is the same 401 body.
-- `GET /api/session` returns the tenant name, namespace, login, and
+- `GET /api/session` returns the tenant name, namespace, login, role and
   scopes for the caller's token.
 - `POST /api/describe` with a table name returns its columns from
   the catalog in the caller's namespace.
@@ -66,6 +63,14 @@ New HTTP routes, all on the existing transport:
   name or column names contain the text, case-insensitive.
 - `GET /api/worksheets`, `POST /api/worksheets` (create, or update
   when an id is given), and `POST /api/worksheets/delete`.
+
+## Definitions
+
+[Define a metric and get it certified](help/define-a-metric.md) to share
+one calculation across worksheets and agents. Password sessions can
+browse and export definitions. A worksheet shows the SQL and trust
+status from its own run, including a warning for every draft used.
+The History view keeps the references and expanded SQL.
 
 ## Limits
 

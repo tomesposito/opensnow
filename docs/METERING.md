@@ -4,15 +4,20 @@ Slice 1.7, issue #10. Every executed query leaves a cost record, and a
 tenant can read its records back in dollars. The metering lives inside
 execution in the opensnow-engine crate. The opensnow-control crate
 persists the records to Postgres and serves the authenticated read
-back. There is no HTTP transport and no UI in this slice.
+back. Worksheets show the cost from the run’s own receipt.
 
 ## What a record holds
 
 One record per executed query, per tenant, with a per-tenant sequence
 number starting at 1:
 
-- tenant, sequence number, and the SQL text as submitted. A tenant
-  reads back its own query history.
+- Tenant, sequence number and the expanded, namespace-qualified SQL
+  that ran. A tenant reads back its own query history.
+- `metric_refs` records each metric once as `{name, version, status}`.
+  The nullable JSONB column in `query_cost_records` can be null for
+  ordinary SQL and earlier records. Clients receive an empty array in
+  that case. Saving or certifying a definition later leaves these
+  references unchanged. Only the current definition text is retained.
 - kind: query, or background for non-query work (below).
 - status: completed, failed (a planning or execution error), or
   cost_cap_exceeded (the existing rows cap aborted the stream).
@@ -49,6 +54,11 @@ model comparison in docs/COST-MODEL.md asked for.
 
 ## The recording rule
 
+Reading a definition adds no query or charge. HTTP, MCP, dashboard
+refresh and PostgreSQL wire queries all expand `metrics.<name>` before
+the guard. One expanded statement gets one admission decision and at
+most one record, including when a metric appears twice.
+
 Every EngineService::execute call for a registered tenant that passes
 admission and reaches planning leaves exactly one record. That
 includes queries that fail planning, queries that fail during
@@ -82,9 +92,9 @@ Through the control plane, authenticated by token like list_tables:
 
 - ControlPlane::execute_authenticated syncs the tenant's new records
   into the Postgres table query_cost_records after every call, on the
-  success path and on the engine error path alike. Sync is idempotent:
-  the table has a unique constraint on (tenant_id, seq) and already
-  stored sequences are skipped.
+  success path and on the engine error path alike. Pending receipts
+  retain their references until inserted. A unique constraint on
+  (tenant_id, seq) makes retrying an insert idempotent.
 - ControlPlane::cost_records(token) syncs, then reads the caller's own
   tenant records back from Postgres. Because they are read from
   Postgres, they survive an engine restart.

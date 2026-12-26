@@ -9,7 +9,7 @@ shipped in slice 1.9, issue #12; see docs/MCP.md.
 ## Schema
 
 Schema setup is plain SQL in the crate, applied by `ensure_schema`. It is
-idempotent and uses no migration framework. Five tables:
+idempotent and uses no migration framework. The control plane stores the following tables.
 
 - tenants: id (text primary key), name (unique), status (active,
   suspended, or deleted), cost_cap_units (nullable bigint), namespace
@@ -21,13 +21,19 @@ idempotent and uses no migration framework. Five tables:
   (references users), token_hash (unique), scopes (read, write, or both),
   revoked flag, expires_at, created_at, updated_at.
 - query_cost_records: tenant_id (references tenants) and seq, unique
-  together, SQL text, kind, status, rows and bytes returned, elapsed
+  together, SQL text, metric_refs, kind, status, rows and bytes returned, elapsed
   milliseconds, vCPU-seconds, cost in dollars, start time. Added in
   slice 1.7, issue #10. See docs/METERING.md.
 - worksheets: id (text primary key), tenant_id (references tenants),
   user_id (references users), name, sql_text, created_at, updated_at.
   Added in slice 1.8, issue #11, for server-side saved worksheets.
   See docs/WORKSHEETS-UI.md.
+
+- `dashboards` stores ordered worksheet IDs and the last refresh for one user.
+- `definitions` stores shared terms and metrics, unique by tenant and name.
+  The creator and certifier reference user IDs. Saves validate the text and
+  unqualified SQL, increment the version and clear certification. See the
+  [definition routes and permissions](MCP.md#http-transport).
 
 Every tenant-scoped read filters by tenant id in the query itself.
 
@@ -98,7 +104,11 @@ namespace is `t` plus the first 16 characters of the tenant id with
 dashes removed. Tables live under `ice.<namespace>.<table>`.
 
 The authenticated execute path checks the token, the tenant status, and
-the scope before execution. The guard walks the parsed statement and
+the scope before execution. Before the guard runs, the resolver replaces
+each `metrics.<name>` table factor with the tenant's metric SELECT as a
+derived table. A missing metric returns the same named error even if it
+exists elsewhere. A term or a nested metric reference is invalid.
+The guard walks the parsed statement and
 qualifies every table reference to the caller's own namespace, including
 mutation targets, sources, and nested queries. A name that points at another namespace is
 rejected. Input rules fail closed: exactly one statement, plain

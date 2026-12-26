@@ -117,6 +117,34 @@
   .dashboard-pick-row{display:flex;align-items:center;gap:8px;padding:6px 0}
   .dashboard-pick-row label{flex:1}
   @media(max-width:720px){.dashboard-grid{grid-template-columns:1fr}.chart-options{grid-template-columns:1fr}}
+  /* Definitions and the worksheet snapshot */
+  #section-definitions{max-width:1120px;margin:auto;padding:24px}
+  .definition-panel{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:20px}
+  .definition-panel .toolbar{margin-top:0}
+  .definition-panel .sub{font-size:13px}
+  .definition-row{display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:10px;padding:14px;background:white;color:inherit;text-align:left;width:100%;font:inherit;cursor:pointer;margin-top:9px}
+  .definition-row:hover{border-color:var(--brand);background:#f8fafc}
+  .definition-icon{display:grid;place-items:center;flex:none;width:36px;height:36px;font-size:19px;background:var(--brand-l);color:var(--brand-d);border-radius:8px}
+  .definition-description{display:grid;gap:3px;min-width:0;flex:1;overflow-wrap:anywhere}
+  .definition-description .sub{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .definition-stamp{width:220px;overflow-wrap:anywhere}
+  .definition-status{font-size:12px;font-weight:700;padding:3px 10px;border-radius:20px;background:var(--amber-bg);border:1px solid #fde68a;color:var(--amber);vertical-align:middle}
+  .definition-status.governed{color:var(--green);background:var(--green-bg);border-color:#bbf7d0}
+  .definition-split,.with-definitions{display:grid;gap:16px;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);align-items:start}
+  .definition-split>*{min-width:0}
+  .definition-code,#definition-text{font:13px/1.65 var(--mono);border:1px solid var(--line2);border-radius:8px;background:#f8fafc;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:#1e293b}
+  #definition-text{min-height:248px;resize:vertical}
+  .definition-code{margin:8px 0}
+  .definition-code b{color:var(--brand-d)}
+  .definition-panel h2,.definition-panel h3{margin:0;overflow-wrap:anywhere}
+  .definition-panel h3{font-size:15px}
+  .definition-back{margin-bottom:14px}
+  .definition-snapshot{margin-top:10px;padding:14px;overflow-wrap:anywhere}
+  .definition-snapshot p{margin:8px 0}
+  .definition-run{min-width:0}
+  .definition-mcp{font:12px/1.5 var(--mono);background:var(--ink);color:#dbeafe;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:8px;padding:12px;max-height:250px}
+  @media(max-width:950px){.topbar{height:auto;flex-wrap:wrap;padding:10px}.navtabs{order:5;flex-wrap:wrap;width:100%}.with-definitions,.definition-split{grid-template-columns:minmax(0,1fr)}.definition-row{flex-wrap:wrap}.definition-stamp{width:auto}}
+  @media(max-width:680px){#section-definitions{padding:10px}.definition-panel{padding:12px}.definition-description{flex-basis:70%}#section-worksheets{grid-template-columns:minmax(0,1fr)}.navtab{padding:5px}.topbar{position:static}}
 </style>
 </head>
 <body>
@@ -165,6 +193,7 @@
       <button class="navtab active" data-view="navigate">Navigate</button>
       <button class="navtab" data-view="worksheets">Worksheets</button>
       <button class="navtab" data-view="dashboards">Dashboards</button>
+      <button class="navtab" data-view="definitions">Definitions</button>
       <button class="navtab" data-view="history">History</button>
     </nav>
     <button class="btn small" id="btn-signout">Sign out</button>
@@ -236,6 +265,9 @@
         <div class="panel red hidden" id="panel-error"></div>
         <div class="panel amber hidden" id="panel-cap"></div>
         <div id="results-wrap" class="hidden">
+          <div class="panel amber hidden" id="draft-warning" role="alert"></div>
+          <div id="result-layout">
+          <div class="definition-run">
           <div class="toolbar result-tabs" role="tablist" aria-label="Worksheet results">
             <button class="btn small" id="tab-results" role="tab" aria-selected="true" aria-controls="results-grid">Results</button>
             <button class="btn small hidden" id="tab-chart" role="tab" aria-selected="false" aria-controls="worksheet-chart">Chart</button>
@@ -244,6 +276,9 @@
           <div class="gridwrap" id="results-grid" role="tabpanel" aria-labelledby="tab-results"></div>
           <div class="chart hidden" id="worksheet-chart" role="tabpanel" aria-labelledby="tab-chart"></div>
           <div class="costline" id="results-cost"></div>
+          </div>
+          <aside id="run-definitions" aria-label="Definitions used"></aside>
+          </div>
         </div>
       </div>
     </div>
@@ -256,6 +291,7 @@
         <button class="dashboard-nav" id="dashboard-nav-catalog">Catalog</button>
         <button class="dashboard-nav" id="dashboard-nav-worksheets">Worksheets <span id="dashboard-worksheet-count"></span></button>
         <button class="dashboard-nav" aria-current="page" id="dashboard-nav-dashboards">Dashboards <span id="dashboard-count"></span></button>
+        <button class="dashboard-nav" id="dashboard-nav-definitions">Definitions</button>
         <h4>History</h4>
         <button class="dashboard-nav" id="dashboard-nav-history">Query history and costs</button>
         <p class="sub dashboard-side-note">OpenSight can connect to opensnow as a data source.</p>
@@ -334,6 +370,11 @@
     </form>
   </dialog>
 
+  <section id="section-definitions" class="main hidden" aria-label="Definitions">
+    <div id="definition-view" class="definition-panel"></div>
+    <p class="panel red hidden" id="definition-error" role="alert"></p>
+  </section>
+
   <!-- History: state 9 -->
   <section id="section-history" class="hidden" style="padding:18px">
     <h2 style="margin:0 0 4px;font-size:17px">Query history</h2>
@@ -379,7 +420,7 @@ async function api(method, path, body) {
     err.data = data;
     throw err;
   }
-  return data;
+  return res.headers.get("content-type")?.startsWith("text/plain") ? text : data;
 }
 
 // State 10: a 401 after sign-in ends the session with the same opaque
@@ -389,6 +430,10 @@ function sessionEnded() {
   sessionStorage.removeItem("osn_token");
   sessionInfo = null;
   resetAnalytics();
+  clearDefinitions();
+  $("tb-tenant").textContent = $("tb-login").textContent = "";
+  $("history-body").replaceChildren();
+  $("ws-list").replaceChildren();
   $("view-app").classList.add("hidden");
   $("view-signin").classList.add("hidden");
   $("view-session-ended").classList.remove("hidden");
@@ -465,6 +510,8 @@ document.querySelectorAll(".navtab").forEach((tab) => {
     const view = tab.dataset.view;
     $("section-navigate").classList.toggle("hidden", view !== "navigate");
     $("section-worksheets").classList.toggle("hidden", view !== "worksheets");
+    $("section-definitions").classList.toggle("hidden", view !== "definitions");
+    if (view === "definitions") loadDefinitions();
     $("section-history").classList.toggle("hidden", view !== "history");
     $("section-dashboards").classList.toggle("hidden", view !== "dashboards");
     $("view-app").classList.toggle("dashboard-list-open", view === "dashboards");
@@ -604,33 +651,16 @@ function hideRunPanels() {
   $("btn-csv").classList.add("hidden");
 }
 
-async function latestRecordCount() {
-  try {
-    const data = await api("GET", "/api/cost-records");
-    return (data.records || []).length;
-  } catch (e) { return -1; }
-}
-
-// States 7 and 8: after a failed run, re-read the cost records. A new
-// record means the query executed and was metered; no new record means
-// it was rejected before execution and has no cost.
-async function showError(err, recordsBefore) {
+// Use the receipt from this request. Other tenant members can run
+// queries concurrently, so the latest history entry may belong to them.
+function showError(err) {
   hideRunPanels();
   const isCap = /cost cap/i.test(err.message);
   let recordNote = "";
-  if (recordsBefore >= 0) {
-    try {
-      const data = await api("GET", "/api/cost-records");
-      const records = data.records || [];
-      if (records.length > recordsBefore) {
-        const r = records[records.length - 1];
-        recordNote = "Cost record #" + r.seq + " · Status " + r.status + " · " +
-          Number(r.vcpu_seconds).toFixed(3) + " vCPU-sec · Cost " + fmtUsd(r.cost_dollars) +
-          ". Failed queries are still metered.";
-      } else {
-        recordNote = "Not executed. No cost recorded.";
-      }
-    } catch (e) { recordNote = ""; }
+  if (err.data && "cost_record" in err.data) {
+    const r = err.data.cost_record;
+    recordNote = r ? "Cost record #" + r.seq + " · Status " + r.status + " · Cost " + exactDollars(r.cost_dollars)
+      : "Not executed. No cost recorded.";
   }
   if (isCap) {
     const panel = $("panel-cap");
@@ -667,7 +697,6 @@ async function runQuery() {
     $("running-line").innerHTML = "Elapsed <b>" + secs + " s</b>" + esc(totals);
   }, 100);
   $("running-line").innerHTML = "Elapsed <b>0.0 s</b>" + esc(totals);
-  const recordsBefore = await latestRecordCount();
   try {
     const result = await callApi("POST", "/api/execute", { sql });
     clearInterval(timer);
@@ -676,16 +705,17 @@ async function runQuery() {
     lastResult = result;
     $("results-wrap").classList.remove("hidden");
     $("results-grid").innerHTML = gridHtml(result);
+    showRunDefinitions(result);
     const o = result.outcome;
     $("results-cost").innerHTML = "<b>" + result.row_count + " rows</b> · Elapsed " +
       (Number(o.elapsed_ms) / 1000).toFixed(2) + " s · " + Number(o.bytes_returned) + " bytes · " +
-      Number(o.vcpu_seconds).toFixed(3) + " vCPU-sec · Cost <b>" + fmtUsd(o.cost_dollars) + "</b> · Record #" + o.cost_record_seq;
+      Number(o.vcpu_seconds).toFixed(3) + " vCPU-sec · Cost <b>" + exactDollars(o.cost_dollars) + "</b> · Record #" + o.cost_record_seq;
     $("btn-csv").classList.remove("hidden");
     showWorksheetResult(Boolean(activeChartSpec));
   } catch (e) {
     clearInterval(timer);
     if (e.status === 401 || selection !== worksheetSelection) return;
-    await showError(e, recordsBefore);
+    showError(e);
   } finally {
     $("btn-run").disabled = false;
   }
@@ -720,7 +750,8 @@ async function loadHistory() {
   records.forEach((r) => {
     const tr = document.createElement("tr");
     const when = r.started_at_unix_ms ? new Date(r.started_at_unix_ms).toLocaleTimeString() : "";
-    tr.innerHTML = "<td>" + esc(when) + "</td><td class='mono'>" + esc((r.sql || "").slice(0, 60)) + "</td>" +
+    tr.innerHTML = "<td>" + esc(when) + "</td><td class='mono'>" + esc((r.sql || "").slice(0, 60)) +
+      (r.metric_refs || []).map(d => "<br>" + esc(d.name) + " v" + d.version + " " + definitionBadge(d.status)).join("") + "</td>" +
       "<td>" + esc(r.status) + "</td><td>" + r.rows_returned + "</td><td>" + (Number(r.elapsed_ms) / 1000).toFixed(2) + " s</td>" +
       "<td>" + fmtUsd(r.cost_dollars) + "</td>";
     const td = document.createElement("td");
@@ -746,6 +777,7 @@ async function loadHistory() {
 <script src="/assets/vega.js"></script>
 <script src="/assets/vega-lite.js"></script>
 <script src="/assets/vega-embed.js"></script>
+<script src="/assets/definitions.js"></script>
 <script src="/assets/analytics.js"></script>
 </body>
 </html>

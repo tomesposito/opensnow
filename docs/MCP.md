@@ -37,7 +37,7 @@ The server speaks JSON-RPC 2.0. It handles `initialize`, `ping`,
 - Streamable HTTP style: `POST /mcp` on the HTTP transport, over the
   hosted control plane, with a Bearer token.
 
-Tools:
+The server offers 18 tools.
 
 | Tool | What it does |
 | --- | --- |
@@ -48,6 +48,10 @@ Tools:
 | sample_rows | Up to `limit` rows from one table. Default 10, max 100. |
 | query | One read-only statement. Write statements are refused. |
 | execute_write | One write statement: create, insert, update, delete, merge, drop. Read statements are refused. |
+| list_definitions | List shared metrics and terms with name, kind, meaning, status and version. |
+| get_definition | Pass `name` to read the full text, ID, parsed fields and certification stamp. |
+| set_definition | Pass `definition_text` and optionally `id` to create or edit. Every save requires write scope and produces a draft. |
+| certify_definition | Pass `name` and `status` (`governed` or `draft`). Hosted certification changes require write scope and the admin role. |
 | get_chart_spec | Read a worksheet's Vega-Lite v5 spec. |
 | set_chart_spec | Save or clear a worksheet chart. Hosted calls require write scope. |
 | list_dashboards | List the caller's dashboards. |
@@ -61,7 +65,24 @@ vCPU-seconds, elapsed time, the cost record sequence, and the cost in
 dollars at the internal rate in docs/COST-MODEL.md. That rate is our
 internal cost, not a customer price.
 
-Safety defaults:
+### Use a shared metric
+
+Discover metrics with `list_definitions` and inspect one with `get_definition`.
+Pass the following argument to `query` after
+[defining net revenue](help/define-a-metric.md).
+
+```json
+{"sql":"SELECT region, net_revenue FROM metrics.net_revenue ORDER BY net_revenue DESC"}
+```
+
+Both `query` and `execute_write` return `definitions_used`, an array of
+`{"name":"net_revenue","version":3,"status":"governed"}` objects.
+It is empty for ordinary SQL. Flag any `draft` entry when presenting results.
+Terms have no SQL. Read them with `get_definition`.
+Local mode keeps definitions in `opensnow_definitions` in `catalog.db`.
+The single local user can save and certify them without a token.
+
+### Safety defaults
 
 - Read and write are separate tools. An agent holding only the `query`
   tool cannot change data through this server.
@@ -92,7 +113,9 @@ Routes:
   one-time token.
 - `POST /api/execute` with a Bearer token and `{"sql": ...}`. Returns
   result rows in the same JSON shape the MCP tools return, plus the
-  metered outcome.
+  metered outcome. The `definitions` field holds the exact definition
+  snapshots used by the worksheet. A failed execution returns its own
+  `cost_record` or null when rejected before admission.
 - `GET /api/tables`, `GET /api/cost-records`, and
   `GET /api/cost-summary`, all with a Bearer token.
 - `POST /mcp` with the JSON-RPC body. A Bearer token is required for
@@ -102,6 +125,19 @@ Routes:
   `POST /api/describe`, `POST /api/search`, and the worksheet routes
   `GET /api/worksheets`, `POST /api/worksheets`, and
   `POST /api/worksheets/delete`. See docs/WORKSHEETS-UI.md.
+
+All definition routes use the same Bearer token. Any tenant member can
+read or export definitions, including in a password session. Write access
+requires a write token. The server checks admin status separately.
+
+| Request | Input and response |
+| --- | --- |
+| `GET /api/definitions` | Returns a `definitions` array for the tenant. |
+| `GET /api/definitions/{name}` | Returns one definition. Encode the first letter as `%65` for the literal name `export`. |
+| `POST /api/definitions` | Send `definition_text` and optionally `id`. Returns the saved draft. |
+| `POST /api/definitions/certify` | Send `name` and `status` as for `certify_definition`. Admin only. |
+| `POST /api/definitions/delete` | Send `name`. Deleting a governed definition also requires the admin role. |
+| `GET /api/definitions/export` | Returns one UTF-8 plain-text bundle with status, version and portable definition text. |
 
 See [Analytics](ANALYTICS.md) for the chart and dashboard routes.
 

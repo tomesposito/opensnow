@@ -22,6 +22,8 @@ driver. Connect using the opensnow tenant name as the database.
 
 ## Docs
 
+- [Define a metric and get it certified](docs/help/define-a-metric.md)
+- [Release notes](docs/help/release-notes.md)
 - SOLUTION_DESIGN.md - vision, architecture, and the decided design (living document)
 - docs/BUSINESS-CASE.md - the scored case, verdict, gates, and kill criteria
 - docs/DECISIONS.md - the decision queue for the solution design (D-01 to D-07 decided)

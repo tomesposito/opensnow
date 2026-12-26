@@ -400,3 +400,68 @@ async fn analytics_http_and_mcp_share_owned_worksheets_and_cost_records() -> Tes
     server.abort();
     fx.teardown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definitions_http_worksheet_dashboard_cap_and_session() -> TestResult {
+    let Some(fx) = setup("definitions").await? else { return Ok(()); };
+    let owner = fx.plane.provision_tenant("alpha", "tom", "admin-password", None, None).await?;
+    let other = fx.plane.provision_tenant("other", "bob", "other-password", None, None).await?;
+    let read = fx.plane.sign_in("alpha", "tom", "admin-password").await?.token;
+    let (addr, server) = fx.serve_http().await;
+    let request = |method, path, token, body| {
+        let wire = req(method, path, Some(token), &body);
+        async move { http_json(addr, &wire).await }
+    };
+    let text = "name: sales\nkind: metric\nmeaning: Booked sales\nsql:\n  SELECT 8 AS amount";
+    let input = json!({"definition_text": text});
+    let sql = "SELECT * FROM metrics.sales";
+    assert_eq!(request("POST", "/api/definitions", &read, input.clone()).await.0, 403);
+    let (status, saved) = request("POST", "/api/definitions", &owner.token, input.clone()).await;
+    assert_eq!(status, 200, "{saved}");
+    let (status, listed) = request("GET", "/api/definitions", &read, json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed["definitions"], json!([saved]));
+    let (_, found) = request("GET", "/api/definitions/sales", &read, json!({})).await;
+    assert_eq!(found["definition_text"], text);
+    assert_eq!(request("GET", "/api/definitions/sales", &other.token, json!({})).await.0, 404);
+    assert_eq!(request("POST", "/api/execute", &other.token, json!({"sql":sql})).await,
+               (404, json!({"error":"metric sales not found", "cost_record":null})));
+    let (status, run) = request("POST", "/api/execute", &read, json!({"sql":sql})).await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["definitions_used"], json!([{"name":"sales","status":"draft","version":1}]));
+    assert_eq!(run["definitions"][0]["sql_text"], "SELECT 8 AS amount");
+    let cert = json!({"name":"sales","status":"governed"});
+    assert_eq!(request("POST", "/api/definitions/certify", &read, cert.clone()).await.0, 403);
+    let (_, governed) = request("POST", "/api/definitions/certify", &owner.token, cert).await;
+    assert_eq!(governed["certified_by"], "tom");
+    let (status, head, bundle) = http_raw(addr, &req("GET", "/api/definitions/export", Some(&read), &json!({}))).await;
+    assert_eq!(status, 200);
+    assert!(head.contains("text/plain") && bundle.contains(text) && bundle.contains("governed"));
+    assert!(!bundle.contains("ice."));
+    let ws = fx.plane.save_worksheet(&read, None, "Sales", sql).await?;
+    let board = fx.plane.save_dashboard(&read, None, "Scoreboard", &[ws.id.clone()]).await?;
+    let (status, tile) = request("POST", "/api/dashboards/refresh-tile", &read,
+        json!({"dashboard_id":board.id,"worksheet_id":ws.id})).await;
+    assert_eq!(status, 200, "{tile}");
+    assert_eq!(tile["rows"], run["rows"]);
+    assert_eq!(tile["definitions_used"][0]["status"], "governed");
+    let records = fx.plane.cost_records(&read).await?;
+    assert_eq!(records.len(), 2);
+    for (record, output) in records.iter().zip([run, tile]) {
+        assert_eq!(json!(record.metric_refs), output["definitions_used"]);
+        assert_eq!(record.seq, output["outcome"]["cost_record_seq"]);
+        assert!(record.sql.as_ref().unwrap().contains("(SELECT 8 AS amount) AS sales"));
+    }
+    fx.plane.update_cost_cap(&owner.tenant.id, Some(0)).await?;
+    let (status, refused) = request("POST", "/api/execute", &read, json!({"sql":sql})).await;
+    assert_eq!(status, 403);
+    assert!(refused["cost_record"].is_null());
+    assert_eq!(fx.plane.cost_records(&read).await?.len(), 2);
+    assert_eq!(request("POST", "/api/definitions/delete", &owner.token, json!({"name":"sales"})).await.0, 200);
+    fx.plane.suspend_tenant(&owner.tenant.id).await?;
+    for path in ["/api/definitions", "/api/definitions/sales", "/api/definitions/export"] {
+        assert_eq!(request("GET", path, &read, json!({})).await, (401, json!({"error":"authentication failed"})));
+    }
+    server.abort();
+    fx.teardown().await
+}

@@ -1,10 +1,11 @@
 //! Tenant lifecycle and the authenticated execute path. One auth check is
 //! shared by the in-process SQL endpoint and any future UI caller. There is
 //! no HTTP transport in this slice.
-use std::{ops::ControlFlow, sync::Arc, time::Duration};
+use std::{collections::{HashMap, VecDeque}, ops::ControlFlow, sync::Arc, time::Duration};
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_datafusion::IcebergCatalogProvider;
-use opensnow_engine::{CostRecord, EngineService, QueryResult, ResourceGroup, TenantCostSummary};
+use crate::{CostRecord, QueryResult, Definition, definitions::resolve_metrics};
+use opensnow_engine::{EngineService, ResourceGroup, TenantCostSummary};
 use opensnow_storage::StorageCatalog;
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Query, TableFactor, VisitMut, VisitorMut};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
@@ -20,7 +21,7 @@ pub fn namespace_for_tenant(tenant_id: &str) -> String {
     format!("t{}", &compact[..compact.len().min(16)])
 }
 
-fn valid_ident(s: &str) -> bool {
+pub(crate) fn valid_ident(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63
         && s.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -34,6 +35,17 @@ pub enum Access { Read, Write }
 /// multi-statement input are rejected before parsing, and any table
 /// reference shape the AST rewrite cannot bind is rejected by it.
 pub fn guard_sql(namespace: &str, sql: &str) -> Result<(String, Access)> {
+    let (mut stmt, access) = parse_statement(sql)?;
+    Ok((qualify_statement(namespace, &mut stmt)?, access))
+}
+
+/// Tool routing may inspect statement kind before metric resolution. It
+/// grants no access. Execution always guards the expanded SQL.
+pub fn classify_sql(sql: &str) -> Result<Access> {
+    Ok(parse_statement(sql)?.1)
+}
+
+pub(crate) fn parse_statement(sql: &str) -> Result<(sqlparser::ast::Statement, Access)> {
     if sql.contains("--") || sql.contains("/*") { return Err(ControlError::AccessDenied("comments are not accepted".into())); }
     // Quoted identifiers are never inspected by the rewrite below and
     // the guard itself never emits them, so any double quote fails
@@ -43,7 +55,7 @@ pub fn guard_sql(namespace: &str, sql: &str) -> Result<(String, Access)> {
     let dialect = GenericDialect {};
     let mut statements = Parser::parse_sql(&dialect, sql).map_err(|e| ControlError::InvalidInput(e.to_string()))?;
     if statements.len() != 1 { return Err(ControlError::AccessDenied("exactly one statement is required".into())); }
-    let mut stmt = statements.pop().unwrap();
+    let stmt = statements.pop().unwrap();
     let access = match &stmt {
         sqlparser::ast::Statement::Query(_) => Access::Read,
         sqlparser::ast::Statement::Insert(_) | sqlparser::ast::Statement::CreateTable(_)
@@ -51,8 +63,7 @@ pub fn guard_sql(namespace: &str, sql: &str) -> Result<(String, Access)> {
         | sqlparser::ast::Statement::Update { .. } | sqlparser::ast::Statement::Merge { .. } => Access::Write,
         _ => return Err(ControlError::AccessDenied("statement type is not allowed".into())),
     };
-    let rewritten = qualify_statement(namespace, &mut stmt)?;
-    Ok((rewritten, access))
+    Ok((stmt, access))
 }
 
 /// Classifies guarded SQL using the same parser as the guard and writer.
@@ -142,7 +153,7 @@ impl VisitorMut for TableQualifier<'_> {
         let mut parts: Vec<String> = Vec::with_capacity(relation.0.len());
         for part in &relation.0 {
             match part {
-                ObjectNamePart::Identifier(ident) => parts.push(ident.value.clone()),
+                ObjectNamePart::Identifier(ident) if ident.quote_style.is_none() => parts.push(ident.value.clone()),
                 _ => return self.fail("table reference shape is not accepted".into()),
             }
         }
@@ -174,22 +185,32 @@ fn qualify_name(namespace: &str, name: &str) -> Result<String> {
     Ok(format!("ice.{namespace}.{table}"))
 }
 
+#[derive(Default)]
+struct HostedEngine {
+    service: EngineService,
+    // Keep provenance with the exact receipt until the idempotent insert
+    // succeeds, including across transient database failures.
+    pending: HashMap<String, VecDeque<CostRecord>>,
+}
+
 pub struct ControlPlane {
     store: ControlStore,
-    engine: Arc<Mutex<EngineService>>,
+    engine: Mutex<HostedEngine>,
     storage: Arc<StorageCatalog>,
 }
 
 impl ControlPlane {
     pub fn new(store: ControlStore, storage: Arc<StorageCatalog>) -> Self {
-        Self { store, engine: Arc::new(Mutex::new(EngineService::new())), storage }
+        Self { store, engine: Mutex::new(HostedEngine::default()), storage }
     }
 
     pub fn store(&self) -> &ControlStore { &self.store }
-    pub async fn is_registered(&self, tenant_id: &str) -> bool { self.engine.lock().await.is_registered(tenant_id) }
+    pub async fn is_registered(&self, tenant_id: &str) -> bool { self.engine.lock().await.service.is_registered(tenant_id) }
 
     async fn register_engine_tenant(&self, tenant: &TenantRecord) -> Result<()> {
-        let mut engine = self.engine.lock().await;
+        let mut state = self.engine.lock().await;
+        self.sync_cost_records(&tenant.id, &mut state).await?;
+        let engine = &mut state.service;
         if engine.is_registered(&tenant.id) { return Ok(()); }
         let last_seq = self.store.max_cost_seq(&tenant.id).await?;
         engine.register_tenant_with_cost_sequence(tenant.id.clone(), ResourceGroup {
@@ -204,7 +225,8 @@ impl ControlPlane {
     }
 
     async fn unregister_engine_tenant(&self, tenant_id: &str) {
-        let mut engine = self.engine.lock().await;
+        let mut state = self.engine.lock().await;
+        let engine = &mut state.service;
         if engine.is_registered(tenant_id) { let _ = engine.unregister_tenant(tenant_id); }
     }
 
@@ -445,7 +467,8 @@ impl ControlPlane {
     ) -> Result<QueryResult> {
         *receipt = None;
         let tenant = self.active_tenant(principal).await?;
-        let (rewritten, access) = guard_sql(&principal.namespace, sql)?;
+        let (expanded, definitions) = resolve_metrics(sql, self.store.definitions(&principal.tenant_id)).await?;
+        let (rewritten, access) = guard_sql(&principal.namespace, &expanded)?;
         let allowed = match access {
             Access::Read => principal.has_scope(TokenScope::Read) || principal.has_scope(TokenScope::Write),
             Access::Write => principal.has_scope(TokenScope::Write),
@@ -457,7 +480,9 @@ impl ControlPlane {
         // runs before the lock below. Suspended and deleted tenants
         // never reach this point: the status check above stops them.
         self.register_engine_tenant(&tenant).await?;
-        let engine = self.engine.lock().await;
+        let mut state = self.engine.lock().await;
+        let engine = &state.service;
+        let mut charge = None;
         let result = if uses_storage_writer(&rewritten)? {
             let mut affected = 0;
             let result = engine.execute_mutation_with_record(&principal.tenant_id, &rewritten, async {
@@ -466,39 +491,36 @@ impl ControlPlane {
                 affected = self.storage.execute_counted_mutation(&rewritten).await?;
                 engine.context(&principal.tenant_id)?.register_catalog("ice", Arc::new(provider));
                 Ok(())
-            }, receipt).await;
+            }, &mut charge).await;
             result.map(|mut result| {
                 result.rows_affected = Some(affected);
                 result
             })
         } else {
-            engine.execute_with_record(&principal.tenant_id, &rewritten, receipt).await
+            engine.execute_with_record(&principal.tenant_id, &rewritten, &mut charge).await
         };
-        // Metering records sync to Postgres on both paths: a failed or
-        // cap-aborted query executed and left a record too. On the error
-        // path the original engine error wins over a sync failure.
-        let records = engine.cost_records(&principal.tenant_id).unwrap_or_default();
-        match result {
-            Ok(query_result) => {
-                self.sync_cost_records(&principal.tenant_id, &records).await?;
-                Ok(query_result)
-            }
-            Err(engine_error) => {
-                let _ = self.sync_cost_records(&principal.tenant_id, &records).await;
-                Err(engine_error.into())
-            }
+        if let Some(record) = charge {
+            let cost = CostRecord {
+                record,
+                metric_refs: definitions.iter().map(Definition::reference).collect(),
+            };
+            state.pending.entry(principal.tenant_id.clone()).or_default().push_back(cost.clone());
+            *receipt = Some(cost);
         }
+        // Flush on both paths. The original engine error wins on failure.
+        let synced = self.sync_cost_records(&principal.tenant_id, &mut state).await;
+        let result = result?;
+        synced?;
+        Ok(QueryResult::new(result, definitions))
     }
 
-    /// Inserts any engine cost records for this tenant that Postgres does
-    /// not hold yet. Idempotent: stored sequences are skipped, and the
-    /// table's unique constraint backs that up.
-    async fn sync_cost_records(&self, tenant_id: &str, records: &[CostRecord]) -> Result<()> {
-        let stored_max = self.store.max_cost_seq(tenant_id).await?;
-        for record in records {
-            if record.seq > stored_max {
+    async fn sync_cost_records(&self, tenant_id: &str, state: &mut HostedEngine) -> Result<()> {
+        if let Some(queue) = state.pending.get_mut(tenant_id) {
+            while let Some(record) = queue.front() {
                 self.store.insert_cost_record(tenant_id, record).await?;
+                queue.pop_front();
             }
+            state.pending.remove(tenant_id);
         }
         Ok(())
     }
@@ -512,11 +534,8 @@ impl ControlPlane {
 
     async fn cost_records_for(&self, principal: &Principal) -> Result<Vec<CostRecord>> {
         {
-            let engine = self.engine.lock().await;
-            if let Ok(records) = engine.cost_records(&principal.tenant_id) {
-                drop(engine);
-                self.sync_cost_records(&principal.tenant_id, &records).await?;
-            }
+            let mut state = self.engine.lock().await;
+            self.sync_cost_records(&principal.tenant_id, &mut state).await?;
         }
         self.store.list_cost_records(&principal.tenant_id).await
     }
