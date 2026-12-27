@@ -10,7 +10,8 @@ use opensnow_storage::StorageCatalog;
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Query, TableFactor, VisitMut, VisitorMut};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
 use tokio::sync::Mutex;
-use crate::credentials;
+use crate::{credentials, TableColumn};
+use crate::{attach_store::AttachStore, attaches::{Action, Registry}};
 use crate::store::{self, ControlStore, NewTenant, NewToken, NewUser};
 use crate::types::{ControlError, IssuedToken, Principal, ProvisionedTenant, Result, Role, TenantRecord, TenantStatus, TokenScope, WorksheetRecord};
 
@@ -30,13 +31,19 @@ pub(crate) fn valid_ident(s: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access { Read, Write }
 
-/// Qualifies every table reference to the tenant namespace and rejects any
+/// Qualifies native references to the tenant namespace and rejects any
 /// reference outside it. Fail closed: quoted identifiers, comments, and
 /// multi-statement input are rejected before parsing, and any table
 /// reference shape the AST rewrite cannot bind is rejected by it.
 pub fn guard_sql(namespace: &str, sql: &str) -> Result<(String, Access)> {
+    guard_sql_with_attaches(namespace, sql, &[]).map(|(sql, access, _)| (sql, access))
+}
+
+/// Also return referenced shares so failure handling only touches those catalogs.
+pub fn guard_sql_with_attaches(namespace: &str, sql: &str, attaches: &[String]) -> Result<(String, Access, Vec<String>)> {
     let (mut stmt, access) = parse_statement(sql)?;
-    Ok((qualify_statement(namespace, &mut stmt)?, access))
+    let shared = qualify_statement(namespace, &mut stmt, attaches)?;
+    Ok((stmt.to_string(), access, shared))
 }
 
 /// Tool routing may inspect statement kind before metric resolution. It
@@ -81,8 +88,8 @@ pub fn uses_storage_writer(sql: &str) -> Result<bool> {
 /// visited, not just the name after a keyword (issue #22). Table
 /// references inside subqueries, set operation branches, and the source
 /// of INSERT INTO ... SELECT are visited the same way.
-fn qualify_statement(namespace: &str, stmt: &mut sqlparser::ast::Statement) -> Result<String> {
-    let mut qualifier = TableQualifier { namespace, cte_scopes: Vec::new(), qualified: 0, error: None };
+fn qualify_statement(namespace: &str, stmt: &mut sqlparser::ast::Statement, attaches: &[String]) -> Result<Vec<String>> {
+    let mut qualifier = TableQualifier { namespace, attaches, shared: Vec::new(), cte_scopes: Vec::new(), qualified: 0, error: None };
     let flow = stmt.visit(&mut qualifier);
     if let Some(error) = qualifier.error { return Err(error); }
     if matches!(flow, ControlFlow::Break(())) {
@@ -91,7 +98,7 @@ fn qualify_statement(namespace: &str, stmt: &mut sqlparser::ast::Statement) -> R
     if qualifier.qualified == 0 && !matches!(stmt, sqlparser::ast::Statement::Query(_)) {
         return Err(ControlError::AccessDenied("no table reference found".into()));
     }
-    Ok(stmt.to_string())
+    Ok(qualifier.shared)
 }
 
 /// AST visitor that qualifies each relation it reaches. CTE names in
@@ -102,8 +109,10 @@ fn qualify_statement(namespace: &str, stmt: &mut sqlparser::ast::Statement) -> R
 /// error recorded in `error`.
 struct TableQualifier<'a> {
     namespace: &'a str,
+    attaches: &'a [String],
     cte_scopes: Vec<Vec<String>>,
     qualified: usize,
+    shared: Vec<String>,
     error: Option<ControlError>,
 }
 
@@ -123,6 +132,13 @@ impl VisitorMut for TableQualifier<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        use sqlparser::ast::SetExpr;
+        match query.body.as_ref() {
+            SetExpr::Select(select) if select.into.is_some() => return self.fail("SELECT INTO is not allowed".into()),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) =>
+                return self.fail("nested writes are not allowed".into()),
+            _ => {}
+        }
         let names = match &query.with {
             Some(with) => with.cte_tables.iter().map(|cte| cte.alias.name.value.to_ascii_lowercase()).collect(),
             None => Vec::new(),
@@ -158,6 +174,21 @@ impl VisitorMut for TableQualifier<'_> {
             }
         }
         if parts.len() == 1 && self.is_cte(&parts[0]) { return ControlFlow::Continue(()); }
+        if let [catalog, ns, table] = parts.as_slice() {
+            if self.attaches.iter().any(|a| a.eq_ignore_ascii_case(catalog)) {
+                // DML and DDL targets live outside a query. INSERT's source
+                // has its own Query, so it can read a share.
+                if self.cte_scopes.is_empty() {
+                    return self.fail("shared tables are read-only".into());
+                }
+                if !valid_ident(ns) || !valid_ident(table) {
+                    return self.fail("bad shared table name".into());
+                }
+                self.shared.push(catalog.to_ascii_lowercase());
+                self.qualified += 1;
+                return ControlFlow::Continue(());
+            }
+        }
         let joined = parts.join(".");
         match qualify_name(self.namespace, &joined) {
             Ok(qualified) => {
@@ -188,6 +219,7 @@ fn qualify_name(namespace: &str, name: &str) -> Result<String> {
 #[derive(Default)]
 struct HostedEngine {
     service: EngineService,
+    shares: HashMap<String, Registry>,
     // Keep provenance with the exact receipt until the idempotent insert
     // succeeds, including across transient database failures.
     pending: HashMap<String, VecDeque<CostRecord>>,
@@ -209,7 +241,11 @@ impl ControlPlane {
 
     async fn register_engine_tenant(&self, tenant: &TenantRecord) -> Result<()> {
         let mut state = self.engine.lock().await;
-        self.sync_cost_records(&tenant.id, &mut state).await?;
+        self.ensure_registered(tenant, &mut state).await
+    }
+
+    async fn ensure_registered(&self, tenant: &TenantRecord, state: &mut HostedEngine) -> Result<()> {
+        self.sync_cost_records(&tenant.id, state).await?;
         let engine = &mut state.service;
         if engine.is_registered(&tenant.id) { return Ok(()); }
         let last_seq = self.store.max_cost_seq(&tenant.id).await?;
@@ -221,13 +257,42 @@ impl ControlPlane {
         engine.context(&tenant.id)
             .map_err(ControlError::from)?
             .register_catalog("ice", Arc::new(provider));
-        Ok(())
+        let registry = Registry::restore(self.attach_store(&tenant.id), engine.context(&tenant.id)?).await;
+        match registry {
+            Ok(registry) => { state.shares.insert(tenant.id.clone(), registry); Ok(()) },
+            Err(e) => { let _ = engine.unregister_tenant(&tenant.id); Err(e) }
+        }
+    }
+
+    fn attach_store(&self, id: &str) -> AttachStore {
+        AttachStore::Hosted(self.store.pool().clone(), id.into())
+    }
+
+    pub async fn attach_names(&self, principal: &Principal) -> Result<Vec<String>> {
+        self.attach_store(&principal.tenant_id).names().await
+    }
+
+    pub async fn catalogs(&self, token: &str, action: Action) -> Result<serde_json::Value> {
+        let p = self.authenticate_token(token).await?;
+        let tenant = self.active_tenant(&p).await?;
+        if matches!(action, Action::List) {
+            return Ok(serde_json::json!({"attaches": self.attach_store(&p.tenant_id).list().await?}));
+        }
+        if !p.has_scope(TokenScope::Write) {
+            return Err(ControlError::AccessDenied("write scope required".into()));
+        }
+        let mut state = self.engine.lock().await;
+        self.ensure_registered(&tenant, &mut state).await?;
+        let HostedEngine { shares, service, .. } = &mut *state;
+        shares.get_mut(&tenant.id).ok_or(ControlError::NotFound)?
+            .apply(service.context(&tenant.id)?, &p.namespace, &p.user_id, action).await
     }
 
     async fn unregister_engine_tenant(&self, tenant_id: &str) {
         let mut state = self.engine.lock().await;
         let engine = &mut state.service;
         if engine.is_registered(tenant_id) { let _ = engine.unregister_tenant(tenant_id); }
+        state.shares.remove(tenant_id);
     }
 
     /// One call provisions a tenant, its first admin user, and a first
@@ -468,19 +533,17 @@ impl ControlPlane {
         *receipt = None;
         let tenant = self.active_tenant(principal).await?;
         let (expanded, definitions) = resolve_metrics(sql, self.store.definitions(&principal.tenant_id)).await?;
-        let (rewritten, access) = guard_sql(&principal.namespace, &expanded)?;
+        // Serialize the guard and execution with detach. On a cold start, reject
+        // invalid names and writes before registering any remote providers.
+        let mut state = self.engine.lock().await;
+        let names = self.attach_names(principal).await?;
+        let (rewritten, access, shared) = guard_sql_with_attaches(&principal.namespace, &expanded, &names)?;
         let allowed = match access {
             Access::Read => principal.has_scope(TokenScope::Read) || principal.has_scope(TokenScope::Write),
             Access::Write => principal.has_scope(TokenScope::Write),
         };
         if !allowed { return Err(ControlError::AccessDenied("token scope does not allow this statement".into())); }
-        // A hosted restart starts with an empty engine, so an active
-        // tenant may not be registered yet. Register it on first use.
-        // This is idempotent, and it locks the engine itself, so it
-        // runs before the lock below. Suspended and deleted tenants
-        // never reach this point: the status check above stops them.
-        self.register_engine_tenant(&tenant).await?;
-        let mut state = self.engine.lock().await;
+        self.ensure_registered(&tenant, &mut state).await?;
         let engine = &state.service;
         let mut charge = None;
         let result = if uses_storage_writer(&rewritten)? {
@@ -499,6 +562,9 @@ impl ControlPlane {
         } else {
             engine.execute_with_record(&principal.tenant_id, &rewritten, &mut charge).await
         };
+        if !shared.is_empty() && charge.is_none() && matches!(result, Err(opensnow_engine::EngineError::CostCapExceeded)) {
+            charge = Some(engine.record_cap_refusal(&principal.tenant_id, &rewritten)?);
+        }
         if let Some(record) = charge {
             let cost = CostRecord {
                 record,
@@ -509,6 +575,9 @@ impl ControlPlane {
         }
         // Flush on both paths. The original engine error wins on failure.
         let synced = self.sync_cost_records(&principal.tenant_id, &mut state).await;
+        if !shared.is_empty() && matches!(result, Err(ref e) if !matches!(e, opensnow_engine::EngineError::CostCapExceeded)) {
+            state.shares.get(&tenant.id).ok_or(ControlError::NotFound)?.check_access(&shared).await?;
+        }
         let result = result?;
         synced?;
         Ok(QueryResult::new(result, definitions))
@@ -555,6 +624,16 @@ impl ControlPlane {
     }
 
     pub async fn list_tables_for_principal(&self, principal: &Principal) -> Result<Vec<String>> {
+        let tenant = self.active_tenant(principal).await?;
+        self.register_engine_tenant(&tenant).await?;
+        let mut names = self.native_tables_for_principal(principal).await?;
+        let state = self.engine.lock().await;
+        if let Some(registry) = state.shares.get(&tenant.id) { names.extend(registry.tables()); }
+        names.sort();
+        Ok(names)
+    }
+
+    pub async fn native_tables_for_principal(&self, principal: &Principal) -> Result<Vec<String>> {
         self.active_tenant(principal).await?;
         let namespace = NamespaceIdent::new(principal.namespace.clone());
         let idents = self.storage.catalog.list_tables(&namespace).await
@@ -577,14 +656,32 @@ impl ControlPlane {
 
     /// Catalog columns paired with their Iceberg required flag.
     pub async fn describe_table_fields(&self, principal: &Principal, table: &str) -> Result<Vec<(crate::types::TableColumn, bool)>> {
-        self.active_tenant(principal).await?;
+        let loaded = self.load_for_principal(principal, table).await?;
+        Ok(Self::table_fields(&loaded))
+    }
+
+    pub async fn table_detail(&self, token: &str, table: &str) -> Result<(Vec<TableColumn>, Option<i64>)> {
+        let p = self.authenticate_token(token).await?;
+        let loaded = self.load_for_principal(&p, table).await?;
+        Ok((Self::table_fields(&loaded).into_iter().map(|(c,_)| c).collect(), loaded.metadata().current_snapshot_id()))
+    }
+
+    async fn load_for_principal(&self, principal: &Principal, table: &str) -> Result<iceberg::table::Table> {
+        let tenant = self.active_tenant(principal).await?;
+        if table.contains('.') {
+            self.register_engine_tenant(&tenant).await?;
+            return self.engine.lock().await.shares.get(&tenant.id).ok_or(ControlError::NotFound)?.describe(table).await;
+        }
         if !valid_ident(table) { return Err(ControlError::InvalidInput("bad table name".into())); }
         let ident = TableIdent::new(NamespaceIdent::new(principal.namespace.clone()), table.into());
-        let loaded = self.storage.catalog.load_table(&ident).await.map_err(|_| ControlError::NotFound)?;
+        self.storage.catalog.load_table(&ident).await.map_err(|_| ControlError::NotFound)
+    }
+
+    fn table_fields(loaded: &iceberg::table::Table) -> Vec<(TableColumn, bool)> {
         let schema = loaded.metadata().current_schema();
-        Ok(schema.as_struct().fields().iter().map(|f| (crate::types::TableColumn {
+        schema.as_struct().fields().iter().map(|f| (crate::types::TableColumn {
             name: f.name.clone(), data_type: Self::iceberg_type_name(&f.field_type),
-        }, f.required)).collect())
+        }, f.required)).collect()
     }
 
     pub async fn suspend_tenant(&self, tenant_id: &str) -> Result<TenantRecord> {
@@ -658,4 +755,29 @@ impl ControlPlane {
 }
 
 pub fn token_ttl_default() -> Duration { Duration::from_secs(DEFAULT_TOKEN_TTL_SECONDS as u64) }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    #[test]
+    fn guard_shared_sources_and_native_targets() {
+        let names = vec!["shared".to_string()];
+        let guard = |sql: &str| guard_sql_with_attaches("local", sql, &names);
+        assert_eq!(guard("SELECT * FROM shared.db.events").unwrap().0, "SELECT * FROM shared.db.events");
+        for sql in ["INSERT INTO shared.db.events VALUES (1)", "CREATE TABLE shared.db.events (id INT)",
+            "SELECT id INTO shared.db.events FROM events", "UPDATE shared.db.events SET id=2", "DELETE FROM shared.db.events", "DROP TABLE shared.db.events",
+            "SELECT * FROM other.db.events", "SELECT * FROM shared.events", "SELECT * FROM shared.db.sub.events"] {
+            assert!(matches!(guard(sql), Err(ControlError::AccessDenied(_))), "{sql}");
+        }
+        for name in ["events", "local.events", "ice.local.events"] {
+            assert_eq!(guard(&format!("SELECT * FROM {name}")).unwrap().0, "SELECT * FROM ice.local.events");
+        }
+        assert_eq!(guard("INSERT INTO events SELECT * FROM shared.db.events").unwrap().0,
+            "INSERT INTO ice.local.events SELECT * FROM shared.db.events");
+        for name in ["ice", "METRICS", "local", "not-valid"] {
+            assert!(!crate::attaches::valid_name("local", name));
+        }
+    }
 }

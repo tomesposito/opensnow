@@ -37,12 +37,15 @@ The server speaks JSON-RPC 2.0. It handles `initialize`, `ping`,
 - Streamable HTTP style: `POST /mcp` on the HTTP transport, over the
   hosted control plane, with a Bearer token.
 
-The server offers 18 tools.
+The server offers 21 tools.
 
 | Tool | What it does |
 | --- | --- |
 | provision_database | Hosted: creates a tenant, its first admin, and a first token in one call, and returns the token once. Local: returns the open local database. |
-| list_tables | Tables in the caller's namespace. |
+| attach_catalog | Check a shared catalog and save it. Returns namespace and table counts. Hosted calls need write scope. |
+| list_attached_catalogs | Show names, addresses, warehouses, sign-in modes, status, expiry and refresh times. Any scope. No secrets. |
+| detach_catalog | Remove the catalog named by `name`, its table names and its token. Hosted calls need write scope. |
+| list_tables | Native names and full shared names in sorted order. The `external` array identifies shared tables. |
 | describe_table | Column names and types for one table. |
 | search_schema | Tables and columns whose names contain the query text, case-insensitive. |
 | sample_rows | Up to `limit` rows from one table. Default 10, max 100. |
@@ -64,6 +67,31 @@ Query results carry the metered outcome from slice 1.7: rows returned,
 vCPU-seconds, elapsed time, the cost record sequence, and the cost in
 dollars at the internal rate in docs/COST-MODEL.md. That rate is our
 internal cost, not a customer price.
+
+### Read a shared catalog
+
+Pass `name`, `url`, `warehouse` and `secret` to `attach_catalog`.
+The default `auth_mode` is `credential`. It exchanges the secret for a token
+with `scope` set to `session:role:external` unless you supply another scope.
+Use `token` for a ready-made bearer token. You can include `expires_at`
+for display. A failed check saves nothing. Use HTTPS for an external
+catalog. The provider must issue temporary keys for the files.
+See [Storage](STORAGE.md#shared-catalogs) for supported locations.
+
+Use `list_tables` and `search_schema` to find shared tables.
+Pass a name such as `acme_share.db.events` to `describe_table` or
+`sample_rows`. Detail includes `source_catalog` and `current_snapshot`
+as text to keep the exact ID. A missing snapshot gives null.
+Use the full name in `query`. Each statement reads the current snapshot.
+Nested namespaces appear in discovery only. To make a local copy, use `execute_write`
+with `INSERT INTO events SELECT * FROM acme_share.db.events`.
+
+The HTTP equivalents use the same Bearer token. Send the create fields to
+`POST /api/attaches`. Read the `attaches` array with `GET /api/attaches`.
+Send `{"name":"acme_share"}` to `POST /api/attaches/refresh` to refresh
+the listing or `POST /api/attaches/delete` to disconnect. All three POST
+routes need write scope. If the provider rejects the token, the status
+changes to `access failed`. Detach and attach again with a new token.
 
 ### Use a shared metric
 
@@ -170,8 +198,7 @@ encoding, so a result reads the same on either path.
   This slice builds locally and deploys nothing.
 - docs_search covers only the docs shipped in this repo. It is a
   grounding aid, not a web search.
-- Describe reads the table schema from the catalog in the caller's
-  own namespace. Sample rows go through the execute path, the same
+- Describe reads a native or shared schema visible to the caller. Sample rows go through the execute path, the same
   choice issue #11 makes.
 
 ## Tests

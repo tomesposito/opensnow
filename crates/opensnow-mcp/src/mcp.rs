@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use opensnow_control::{Access, ControlPlane};
+use opensnow_control::{Access, ControlPlane, attaches::{Action, valid_table}};
 use serde_json::{json, Value};
 
 use crate::local::LocalDb;
@@ -46,10 +46,13 @@ fn tool_defs() -> Value {
     let table = json!({"type": "object", "properties": {"table": {"type": "string"}}, "required": ["table"]});
     json!([
         {"name": "provision_database", "description": "Create a database and return its scoped token. Hosted: provisions a tenant in under 5 seconds. Local: returns the open local database.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "admin_login": {"type": "string"}, "admin_password": {"type": "string"}, "cost_cap_units": {"type": "integer"}}}},
-        {"name": "list_tables", "description": "List the tables in the caller's namespace.", "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "describe_table", "description": "Column names and types for one table.", "inputSchema": table},
+        {"name":"attach_catalog","description":"Connect a read-only share. Requires write scope.","inputSchema":{"type":"object","required":["name","url","warehouse","secret"],"properties":{"name":{"type":"string"},"url":{"type":"string"},"warehouse":{"type":"string"},"secret":{"type":"string","writeOnly":true},"auth_mode":{"enum":["credential","token"],"default":"credential"},"scope":{"type":"string","default":"session:role:external"},"expires_at":{"type":"string"}}}},
+        {"name":"list_attached_catalogs","description":"List shared catalogs, expiry and access status.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"detach_catalog","description":"Remove a share and its stored token. Requires write scope.","inputSchema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}},
+        {"name": "list_tables", "description": "List your tables and read-only shared tables. The external array identifies shared names.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "describe_table", "description": "Show columns and types for a listed table. Shared tables include their source catalog and current snapshot.", "inputSchema": table},
         {"name": "search_schema", "description": "Find tables and columns whose names contain the query text, case-insensitive.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
-        {"name": "sample_rows", "description": "Read up to limit sample rows from one table (default 10, max 100).", "inputSchema": {"type": "object", "properties": {"table": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["table"]}},
+        {"name": "sample_rows", "description": "Read sample rows from table or catalog.namespace.table (default 10, max 100).", "inputSchema": {"type": "object", "properties": {"table": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["table"]}},
         {"name": "query", "description": "Run one read-only SQL statement. Write statements are refused; use execute_write.", "inputSchema": sql},
         {"name": "execute_write", "description": "Run one write statement (create, insert, update, delete, merge, drop). Hosted: needs a write-scope token.", "inputSchema": sql},
         {"name": "list_definitions", "description": "List shared metrics and terms, with meaning, version and certification status.", "inputSchema": {"type": "object", "properties": {}}},
@@ -104,23 +107,19 @@ impl McpServer {
                 plane.list_tables(token).await.map_err(|e| -> BoxError { e.to_string().into() })?
             }
         };
-        Ok(json!({"tables": names}))
+        Ok(table_list(names))
     }
 
     async fn describe(&self, auth: Option<&str>, table: &str) -> Result<Value, BoxError> {
-        if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || table.is_empty() {
-            return Err("bad table name".into());
-        }
-        let columns: Vec<Value> = match &self.mode {
-            Mode::Local(db) => db.describe_table(table).await?.iter()
-                .map(|(name, data_type)| json!({"name": name, "type": data_type})).collect(),
+        if !opensnow_control::attaches::discovery_name(table) { return Err("bad table name".into()); }
+        let (columns, snapshot) = match &self.mode {
+            Mode::Local(db) => db.table_detail(table).await?,
             Mode::Hosted(plane) => {
-                let token = self.require_token(auth)?.unwrap();
-                plane.describe_table(token, table).await.map_err(|e| -> BoxError { e.to_string().into() })?
-                    .iter().map(|c| json!({"name": c.name, "type": c.data_type})).collect()
+                let (cols, snapshot) = plane.table_detail(self.require_token(auth)?.unwrap(), table).await?;
+                (cols.into_iter().map(|c| (c.name, c.data_type)).collect(), snapshot)
             }
         };
-        Ok(json!({"table": table, "columns": columns}))
+        Ok(table_detail(table, columns, snapshot, "type"))
     }
 
     async fn call_tool(&self, name: &str, args: &Value, auth: Option<&str>) -> Result<Value, BoxError> {
@@ -149,6 +148,17 @@ impl McpServer {
                     }
                 }
             }
+            "attach_catalog" | "list_attached_catalogs" | "detach_catalog" => {
+                let action = match name {
+                    "attach_catalog" => Action::create(args)?,
+                    "detach_catalog" => Action::Detach(args["name"].as_str().ok_or("name is required")?.into()),
+                    _ => Action::List,
+                };
+                match &self.mode {
+                    Mode::Local(db) => db.catalogs(action).await,
+                    Mode::Hosted(plane) => Ok(plane.catalogs(self.require_token(auth)?.unwrap(), action).await?),
+                }
+            }
             "list_tables" => self.list_tables(auth).await,
             "describe_table" => self.describe(auth, args["table"].as_str().ok_or("table is required")?).await,
             "search_schema" => {
@@ -157,13 +167,18 @@ impl McpServer {
                 let mut hits = Vec::new();
                 for table in tables["tables"].as_array().cloned().unwrap_or_default() {
                     let table = table.as_str().unwrap_or_default().to_string();
-                    if table.to_ascii_lowercase().contains(&query) { hits.push(json!({"table": table, "column": Value::Null})); }
+                    let hit = |column: Option<&str>| {
+                        let mut hit = json!({"table": table, "column": column});
+                        if table.contains('.') { hit["external"] = json!(true); }
+                        hit
+                    };
+                    if table.to_ascii_lowercase().contains(&query) { hits.push(hit(None)); }
                     if let Ok(desc) = self.describe(auth, &table).await {
                         if let Some(columns) = desc["columns"].as_array() {
                             for column in columns {
                                 let col = column["name"].as_str().unwrap_or_default();
                                 if col.to_ascii_lowercase().contains(&query) {
-                                    hits.push(json!({"table": table, "column": col}));
+                                    hits.push(hit(Some(col)));
                                 }
                             }
                         }
@@ -173,7 +188,7 @@ impl McpServer {
             }
             "sample_rows" => {
                 let table = args["table"].as_str().ok_or("table is required")?;
-                if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || table.is_empty() {
+                if !valid_table(table) {
                     return Err("bad table name".into());
                 }
                 let limit = args["limit"].as_u64().unwrap_or(10).min(100);
@@ -324,4 +339,24 @@ impl McpServer {
 
 fn error_reply(id: Value, code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+// Keep the original string array for clients that use names directly in SQL.
+pub(crate) fn table_list(names: Vec<String>) -> Value {
+    let external: Vec<_> = names.iter().filter(|n| n.contains('.')).collect();
+    if external.is_empty() { return json!({"tables": names}); }
+    json!({"tables": names, "external": external})
+}
+
+pub(crate) fn table_detail(name: &str, columns: Vec<(String, String)>, snapshot: Option<i64>, key: &str) -> Value {
+    let mut result = json!({"table": name, "columns": columns.into_iter().map(|(name, ty)|
+        json!({"name": name, (key): ty})).collect::<Vec<_>>()});
+    if key == "data_type" { result.as_object_mut().unwrap().remove("table"); }
+    if let Some((source, _)) = name.split_once('.') {
+        result["external"] = json!(true);
+        result["read_only"] = json!(true);
+        result["source_catalog"] = json!(source);
+        result["current_snapshot"] = json!(snapshot.map(|id| id.to_string()));
+    }
+    result
 }

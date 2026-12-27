@@ -19,6 +19,12 @@ All versions below are exact workspace pins. Cargo.lock pins the rest.
 | arrow | 58.4.1 | crates.io | Apache-2.0 |
 | iceberg | 0.11.0 | vendor/iceberg-0.11.0 | Apache-2.0 |
 | iceberg-datafusion | 0.11.0 | crates.io | Apache-2.0 |
+| iceberg-catalog-rest | 0.11.0 | crates.io | Apache-2.0 |
+| iceberg-storage-opendal | 0.11.0 | crates.io | Apache-2.0 |
+| reqwest | 0.12.28 | crates.io | MIT OR Apache-2.0 |
+| async-trait | 0.1.92 | crates.io | MIT OR Apache-2.0 |
+| bytes | 1.12.1 | crates.io | MIT |
+| typetag | 0.2.23 | crates.io | MIT OR Apache-2.0 |
 | iceberg-catalog-sql | 0.11.0 | crates.io | Apache-2.0 |
 | tokio | 1.54.1 | crates.io | MIT |
 | futures | 0.3.34 | crates.io | MIT OR Apache-2.0 |
@@ -282,3 +288,33 @@ catalog, 5 maintenance, 11 writer, and 1 combined stack. There were 0
 failures and 0 ignored tests. The control integration tests ran against
 throwaway Postgres databases on localhost:5433, and the provisioning
 test measured 0.20 seconds end to end.
+
+## Shared catalog license check (D-04)
+
+On December 27, 2026, we checked the Linux Cargo metadata graph for
+`iceberg-catalog-rest` and `iceberg-storage-opendal`. The two graphs
+together contain 367 distinct packages. Both clients use the same
+vendored Iceberg 0.11.0. We also compared Cargo.lock with commit
+`6e6ddc2` and checked the cached manifests for the other platforms.
+All 73 new package versions have license metadata.
+
+- 69 allow Apache-2.0 or MIT. These include both Iceberg crates,
+  OpenDAL 0.58.2, reqsign and reqwest 0.13.5. The REST client uses
+  reqwest 0.12.28, already in the lock. Both reqwest versions allow
+  MIT or Apache-2.0.
+- aws-lc-rs and aws-lc-sys combine ISC, Apache-2.0, MIT and BSD terms.
+  Preserve the bundled notices.
+- webpki-roots and webpki-root-certs use CDLA-Permissive-2.0.
+  Include the agreement with redistributed root data.
+
+Both HTTP clients use hyper-rustls and the workspace rustls 0.23.46.
+OpenDAL enables AWS-LC as a crypto provider. The pgwire listener uses
+ring. The tree has no native-tls, openssl or openssl-sys crate.
+`openssl-probe` only locates trust certificates on disk.
+
+To repeat the check, run `cargo metadata --locked --offline --format-version 1
+--filter-platform x86_64-unknown-linux-gnu`. Follow the dependency IDs from
+both Iceberg crates in `resolve.nodes`. Check the license field of each
+package. For lockfile additions outside that graph, read the package's
+Cargo.toml in the local registry cache. Use `cargo tree --locked --offline
+-i rustls` and `cargo tree --locked --offline -i iceberg` to check the pins.

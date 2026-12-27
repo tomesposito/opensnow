@@ -1,7 +1,7 @@
 # Deployment D-04 license check
 
-Deployment checked 2026-11-16. The locked Rust audit also covers
-the PostgreSQL wire TLS dependencies added for issue #39. The core
+Deployment checked 2026-11-16. The December 27, 2026 Rust audit covers
+the PostgreSQL wire TLS and shared catalog dependencies. The core
 remains Apache-2.0. Existing pins and the vendored Iceberg Apache-2.0
 patch are described in [PINNED-STACK.md](PINNED-STACK.md).
 
@@ -31,6 +31,7 @@ It adds no program or license. Dockerfile copies only the following:
 | opensnow-mcp, including embedded UI and docs | Apache-2.0, workspace manifests |
 | Vendored worksheet chart renderer | BSD-3-Clause, ISC, MIT, and Unlicense. See the [renderer inventory](../vendor/vega/dependency-licenses.tsv). |
 | Statically linked Rust dependencies | MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, Unlicense, bzip2 and BSL alternatives listed in the inventory below |
+| Embedded webpki root certificates | CDLA-Permissive-2.0. Redistribute the agreement with the data. The image recipe copies the crate's license file. |
 | glibc loader, libc and libm | LGPL-2.1-or-later with upstream exceptions; [glibc COPYING.LIB](https://sourceware.org/git/?p=glibc.git;a=blob;f=COPYING.LIB;hb=HEAD); Debian libc6 copyright copied into the runtime |
 | libgcc_s | GPL-3.0 with GCC Runtime Library Exception 3.1; [upstream exception](https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html), [exception text](https://github.com/gcc-mirror/gcc/blob/master/COPYING.RUNTIME); Debian libgcc-s1 copyright copied into the runtime |
 | CA certificate bundle | Mozilla CA data, MPL-2.0; Debian ca-certificates packaging notices copied into the runtime, [Debian source copyright](https://sources.debian.org/src/ca-certificates/20230311%2Bdeb12u1/debian/copyright/) |

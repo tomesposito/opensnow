@@ -23,29 +23,40 @@ const GROUPS: &[(&str, &[Guide])] = &[
             source: include_str!("../../../../docs/help/define-a-metric.md"),
         }],
     ),
-    ("Share data", &[]),
+    (
+        "Share data",
+        &[Guide {
+            slug: "connect-shared-data",
+            title: "Connect to data someone shared with you",
+            summary: "Open a shared catalog, find a table and check the cost of a query.",
+            source: include_str!("../../../../docs/help/connect-shared-data.md"),
+        }],
+    ),
     ("Read usage and costs", &[]),
 ];
 const NOTES: &str = include_str!("../../../../docs/help/release-notes.md");
 
 macro_rules! images {
     ($($file:literal),*) => {
-        &[$((concat!("images/definitions/", $file),
-            include_bytes!(concat!("../../../../docs/help/images/definitions/", $file)) as &[u8])),*]
+        &[$((concat!("images/", $file),
+            include_bytes!(concat!("../../../../docs/help/images/", $file)) as &[u8])),*]
     };
 }
 
 const IMAGES: &[(&str, &[u8])] = images!(
-    "01-empty.png",
-    "02-list.png",
-    "03-new.png",
-    "04-governed.png",
-    "05-worksheet.png",
-    "06-agent.png",
-    "07-draft.png",
-    "08-cap.png",
-    "09-session-ended.png",
-    "10-export.png"
+    "definitions/01-empty.png",
+    "definitions/02-list.png",
+    "definitions/03-new.png",
+    "definitions/04-governed.png",
+    "definitions/05-worksheet.png",
+    "definitions/06-agent.png",
+    "definitions/07-draft.png",
+    "definitions/08-cap.png",
+    "definitions/09-session-ended.png",
+    "definitions/10-export.png",
+    "shared/02-attach.png",
+    "shared/03-catalog.png",
+    "shared/05-worksheet.png"
 );
 
 fn wants_markdown(headers: &[(String, String)]) -> bool {
@@ -126,7 +137,7 @@ fn page(title: &str, body: &str) -> Response {
     let content = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} — opensnow</title><style>{}</style></head><body>
+<title>{title} · opensnow</title><style>{}</style></head><body>
 <header class="topbar"><a class="logo" href="/"><span class="logo-mark">❄</span>opensnow</a>
 <a class="navtab active" href="/help">Help</a><span class="spacer"></span>
 <a href="/">← Back to opensnow</a></header>
@@ -163,7 +174,7 @@ fn index() -> String {
         }
         body.push_str("</section>");
     }
-    body.push_str(r#"</div><div class="notes-link"><span><b>Release notes</b> — what changed, in plain language, newest first.</span>
+    body.push_str(r#"</div><div class="notes-link"><span><b>Release notes</b> · what changed, in plain language, newest first.</span>
 <a href="/help/release-notes">Read the release notes →</a></div>"#);
     body
 }
@@ -236,7 +247,10 @@ mod tests {
         assert!(guide.contains("<ol>"));
         assert!(guide.contains("Last updated December 26, 2026"));
         assert!(guide.contains("src=\"images/definitions/02-list.png\""));
-        for image in guide.split("src=\"").skip(1) {
+        let shared = html("/help/connect-shared-data").await;
+        assert_eq!(shared.matches("src=\"images/shared/").count(), 3);
+        let pages = guide + &shared;
+        for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
             assert_eq!(response.content_type, "image/png");

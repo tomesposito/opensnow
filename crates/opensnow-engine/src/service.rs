@@ -214,6 +214,13 @@ impl EngineService {
             None, Some(service.to_string()), unix_now_ms(), elapsed, rows, bytes,
         ))
     }
+    /// A shared read refused before planning still appears in history.
+    /// Called only when admission returned no receipt.
+    pub fn record_cap_refusal(&self, name: &str, sql: &str) -> Result<CostRecord, EngineError> {
+        Ok(self.tenant(name)?.record(name, CostRecordKind::Query, CostRecordStatus::CostCapExceeded,
+            Some(sql.into()), None, unix_now_ms(), Duration::ZERO, 0, 0))
+    }
+
     pub async fn acquire(&self, name: &str) -> Result<AdmissionGuard, EngineError> {
         let tenant = self.tenant(name)?;
         tenant.check_cap()?;
