@@ -49,7 +49,8 @@ async fn local_mcp_end_to_end() -> TestResult {
     let list = rpc(&server, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), None).await;
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter()
         .map(|t| t["name"].as_str().unwrap()).collect();
-    for expected in ["provision_database", "list_tables", "describe_table", "search_schema",
+    for expected in ["provision_database", "attach_catalog", "list_attached_catalogs",
+        "detach_catalog", "list_tables", "describe_table", "search_schema",
         "sample_rows", "query", "execute_write", "cost_records", "cost_summary", "docs_search"] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -508,6 +509,7 @@ mod share;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_catalog_funnel() -> TestResult {
+    use std::sync::atomic::Ordering;
     let Some(fx) = setup("shared").await? else {
         return Ok(());
     };
@@ -549,7 +551,9 @@ async fn shared_catalog_funnel() -> TestResult {
             call(server, "list_attached_catalogs", json!({}), auth).await["attaches"],
             json!([])
         );
+        let before = share.lists.load(Ordering::SeqCst);
         let result = call(server, "attach_catalog", share.args(), auth).await;
+        assert_eq!(share.lists.load(Ordering::SeqCst), before + 1);
         assert_eq!(result["namespaces"], 1, "{result}");
         assert_eq!(result["tables"], 1);
         let list = call(server, "list_attached_catalogs", json!({}), auth).await;
@@ -561,8 +565,10 @@ async fn shared_catalog_funnel() -> TestResult {
         );
         let detail = call(server, "describe_table", json!({"table":table}), auth).await;
         assert_eq!(detail["external"], true);
+        assert_eq!(detail["read_only"], true);
         assert_eq!(detail["source_catalog"], "shared");
-        assert!(detail["current_snapshot"].is_string());
+        let snapshot = share.storage.current_snapshot_id(&share::ident()).await?;
+        assert_eq!(detail["current_snapshot"], snapshot.to_string());
         assert_eq!(
             call(server, "search_schema", json!({"query":"events"}), auth).await["matches"][0]
                 ["external"],
@@ -608,6 +614,15 @@ async fn shared_catalog_funnel() -> TestResult {
             rows["rows"]
         );
     }
+    let connections = async |token: &str| {
+        call(&hosted, "list_attached_catalogs", json!({}), Some(token)).await
+    };
+    assert_eq!(connections(&other.token).await["attaches"], json!([]));
+    let visible = connections(&read.token).await;
+    assert_eq!(visible["attaches"][0]["name"], "shared");
+    assert!(!visible.to_string().contains("fixture-pass"));
+    assert!(call_err(&hosted, "detach_catalog", json!({"name":"shared"}), Some(&read.token))
+        .await.contains("write scope"));
     assert!(fx.plane.list_tables(&other.token).await?.is_empty());
     assert!(matches!(
         fx.plane.describe_table(&other.token, table).await,
@@ -659,6 +674,7 @@ async fn shared_catalog_funnel() -> TestResult {
     let records = fx.plane.cost_records(token).await?;
     assert_eq!(records.len(), count + 2);
     assert_eq!(records.last().unwrap().status.as_str(), "failed");
+    assert!(records[count..].iter().all(|r| r.sql.as_deref().unwrap().contains(table)));
     assert!(!format!("{records:?}").contains("fixture-pass"));
     let list = http_request(addr, &req("GET", "/api/attaches", json!({})))
         .await
@@ -669,10 +685,14 @@ async fn shared_catalog_funnel() -> TestResult {
         .revoked
         .store(false, std::sync::atomic::Ordering::SeqCst);
     fx.plane.update_cost_cap(&owner.tenant.id, Some(0)).await?;
+    let before = share.signed_reads.load(Ordering::SeqCst);
     assert_eq!(http_request(addr, &request).await.0, 403);
+    assert_eq!(share.signed_reads.load(Ordering::SeqCst), before);
     let records = fx.plane.cost_records(token).await?;
     assert_eq!(records.len(), count + 3);
     assert_eq!(records.last().unwrap().status.as_str(), "cost_cap_exceeded");
+    assert_eq!(records.last().unwrap().cost_dollars, 0.0);
+    assert_eq!(connections(token).await["attaches"][0]["status"], "access failed");
     assert_eq!(
         call(
             &hosted,
@@ -683,6 +703,8 @@ async fn shared_catalog_funnel() -> TestResult {
         .await["detached"],
         "shared"
     );
+    assert_eq!(connections(token).await["attaches"], json!([]));
+    assert!(!fx.plane.list_tables(token).await?.iter().any(|name| name == table));
     assert!(fx
         .plane
         .execute_authenticated(token, sql)

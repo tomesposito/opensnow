@@ -1,7 +1,8 @@
 use datafusion::prelude::SessionContext;
-use iceberg::{io::LocalFsStorageFactory, Catalog, CatalogBuilder};
+use iceberg::{Catalog, CatalogBuilder};
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_datafusion::IcebergCatalogProvider;
+use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use std::sync::Arc;
 #[path = "support/share.rs"]
 mod share;
@@ -11,7 +12,7 @@ async fn rest_spike() {
     let share = Share::start().await;
     let client = Arc::new(
         RestCatalogBuilder::default()
-            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()))
             .load(
                 "shared",
                 [
@@ -29,6 +30,10 @@ async fn rest_spike() {
             .unwrap(),
     );
     let table = client.load_table(&ident()).await.unwrap();
+    assert_eq!(
+        table.file_io().config().get("s3.endpoint").unwrap(),
+        &share.url
+    );
     assert_eq!(
         table.file_io().config().get("s3.session-token").unwrap(),
         "session"
@@ -55,6 +60,10 @@ async fn rest_spike() {
             .unwrap();
         assert_eq!(
             batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            expected
+        );
+        assert_eq!(
+            share.signed_reads.load(std::sync::atomic::Ordering::SeqCst),
             expected
         );
     }

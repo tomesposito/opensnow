@@ -74,20 +74,24 @@ Pass `name`, `url`, `warehouse` and `secret` to `attach_catalog`.
 The default `auth_mode` is `credential`. It exchanges the secret for a token
 with `scope` set to `session:role:external` unless you supply another scope.
 Use `token` for a ready-made bearer token. You can include `expires_at`
-for display. A failed check saves nothing. This build supports only a
-trusted loopback catalog with local files. See [Storage](STORAGE.md).
+for display. A failed check saves nothing. Use HTTPS for an external
+catalog. The provider must issue temporary keys for the files.
+See [Storage](STORAGE.md#shared-catalogs) for supported locations.
 
 Use `list_tables` and `search_schema` to find shared tables.
 Pass a name such as `acme_share.db.events` to `describe_table` or
 `sample_rows`. Detail includes `source_catalog` and `current_snapshot`
 as text to keep the exact ID. A missing snapshot gives null.
-Use the full name in `query`. To make a local copy, use `execute_write`
+Use the full name in `query`. Each statement reads the current snapshot.
+Nested namespaces appear in discovery only. To make a local copy, use `execute_write`
 with `INSERT INTO events SELECT * FROM acme_share.db.events`.
 
 The HTTP equivalents use the same Bearer token. Send the create fields to
 `POST /api/attaches`. Read the `attaches` array with `GET /api/attaches`.
 Send `{"name":"acme_share"}` to `POST /api/attaches/refresh` to refresh
-the listing or `POST /api/attaches/delete` to disconnect. Both need write scope.
+the listing or `POST /api/attaches/delete` to disconnect. All three POST
+routes need write scope. If the provider rejects the token, the status
+changes to `access failed`. Detach and attach again with a new token.
 
 ### Use a shared metric
 

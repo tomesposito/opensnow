@@ -36,7 +36,11 @@ pub fn load_tls_config(cert: &Path, key: &Path) -> io::Result<ServerConfig> {
             "PEM file contains no private key",
         )
     })?;
-    ServerConfig::builder()
+    // OpenDAL also enables AWS-LC. Select pgwire's existing ring provider
+    // explicitly so rustls need not infer a process-wide default.
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .map_err(io::Error::other)

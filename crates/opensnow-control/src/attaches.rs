@@ -1,4 +1,6 @@
 //! Tenant-local REST catalogs. Only the read facade holds a live client.
+mod storage;
+
 use crate::{
     attach_store::{AttachStore, Change},
     service::valid_ident,
@@ -13,7 +15,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use iceberg::{table::Table, Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
-use iceberg_catalog_rest::RestCatalogBuilder;
+use iceberg_catalog_rest::{OAuth2Manager, RestCatalogBuilder};
 use iceberg_datafusion::IcebergStaticTableProvider;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -160,33 +162,40 @@ struct Entry {
 impl Entry {
     async fn build(a: &Attach) -> Result<Self> {
         let url = reqwest::Url::parse(&a.url).map_err(|_| invalid())?;
-        if !url.username().is_empty()
-            || url.password().is_some()
+        let local_files = storage::loopback(&url);
+        if !storage::valid_endpoint(&url, local_files)
             || url.query().is_some()
             || url.fragment().is_some()
-            || !(url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))))
             || !matches!(a.auth_mode.as_str(), "credential" | "token")
             || a.secret.trim().is_empty()
             || a.warehouse.trim().is_empty()
         {
             return Err(invalid());
         }
+        let uri = a.url.trim_end_matches('/');
         let mut props = HashMap::from([
-            ("uri".into(), a.url.trim_end_matches('/').into()),
+            ("uri".into(), uri.into()),
             ("warehouse".into(), a.warehouse.clone()),
             (
                 "header.X-Iceberg-Access-Delegation".into(),
                 "vended-credentials".into(),
             ),
-            ("rest.auth.type".into(), "oauth2".into()),
-            (a.auth_mode.clone(), a.secret.clone()),
         ]);
-        if a.auth_mode == "credential" {
+        // REST copies catalog properties into FileIO, whose Debug output
+        // includes them. Keep the secret solely in the client's auth manager.
+        let auth = OAuth2Manager::new(format!("{uri}/v1/oauth/tokens"));
+        let auth = if a.auth_mode == "credential" {
             props.insert("scope".into(), a.scope.clone());
-        }
+            let (client, secret) = match a.secret.split_once(':') {
+                Some((id, secret)) => (Some(id.to_owned()), secret),
+                None => (None, a.secret.as_str()),
+            };
+            auth.with_credential(client, secret.to_owned())
+        } else {
+            auth.with_token(a.secret.clone())
+        };
         let http = reqwest::Client::builder()
+            .https_only(!local_files)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10))
@@ -194,7 +203,8 @@ impl Entry {
             .map_err(|_| invalid())?;
         let catalog = RestCatalogBuilder::default()
             .with_client(http)
-            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+            .with_auth_manager(auth)
+            .with_storage_factory(Arc::new(storage::SharedFiles { local_files }))
             .load(&a.name, props)
             .await
             .map_err(remote_error)?;

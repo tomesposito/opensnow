@@ -18,6 +18,7 @@ pub struct Share {
     pub url: String,
     pub nested: Arc<AtomicBool>,
     pub lists: Arc<AtomicUsize>,
+    pub signed_reads: Arc<AtomicUsize>,
     pub revoked: Arc<AtomicBool>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -40,10 +41,17 @@ impl Share {
             .await
             .unwrap(),
         );
+        // The resolving factory dispatches on URI scheme, including for local files.
+        let location = format!("file://{}/warehouse/db", dir.path().display());
         storage
-            .create_namespace(&NamespaceIdent::new("db".into()))
+            .catalog
+            .create_namespace(
+                &NamespaceIdent::new("db".into()),
+                [("location".into(), location)].into(),
+            )
             .await
             .unwrap();
+        storage.refresh().await.unwrap();
         storage
             .sql("create table ice.db.events (id bigint)")
             .await
@@ -60,6 +68,9 @@ impl Share {
         let include_nested = nested.clone();
         let lists = Arc::new(AtomicUsize::new(0));
         let calls = lists.clone();
+        let signed_reads = Arc::new(AtomicUsize::new(0));
+        let reads = signed_reads.clone();
+        let endpoint = url.clone();
         let source = storage.clone();
         let server = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
@@ -92,6 +103,34 @@ impl Share {
                     .split('?')
                     .next()
                     .unwrap();
+                // Serve the real manifest list as a path-style S3 object. The
+                // manifests and Parquet files it points to stay on local disk.
+                if path.starts_with("/fixture/") {
+                    assert!(request.starts_with("get "));
+                    assert!(
+                        request.contains("authorization: aws4-hmac-sha256 credential=temporary/")
+                    );
+                    assert!(request.contains("x-amz-security-token: session\r\n"));
+                    assert!(!request.contains("fixture-pass"));
+                    let table = source.catalog.load_table(&ident()).await.unwrap();
+                    let snapshot = table
+                        .metadata()
+                        .snapshots()
+                        .find(|s| path == format!("/fixture/{}.avro", s.snapshot_id()))
+                        .unwrap();
+                    let bytes = table
+                        .file_io()
+                        .new_input(snapshot.manifest_list())
+                        .unwrap()
+                        .read()
+                        .await
+                        .unwrap();
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    socket.write_all(&bytes).await.unwrap();
+                    continue;
+                }
                 let (status, body) = if path == "/v1/oauth/tokens"
                     && request.contains("client_secret=fixture-pass")
                     && request.contains("scope=session%3arole%3aexternal")
@@ -109,10 +148,14 @@ impl Share {
                         json!({"error":{"message":"fixture-pass","type":"Unauthorized","code":401}}),
                     )
                 } else {
+                    assert!(request.starts_with("get "), "unexpected catalog write");
                     (
                         "200 OK",
                         match path {
-                            "/v1/config" => json!({"defaults":{},"overrides":{}}),
+                            "/v1/config" => {
+                                assert!(request.contains("/v1/config?warehouse=fixture "));
+                                json!({"defaults":{},"overrides":{}})
+                            }
                             "/v1/namespaces" => {
                                 calls.fetch_add(1, Ordering::SeqCst);
                                 if include_nested.load(Ordering::SeqCst) {
@@ -132,7 +175,22 @@ impl Share {
                                 assert!(request
                                     .contains("x-iceberg-access-delegation: vended-credentials"));
                                 let table = source.catalog.load_table(&ident()).await.unwrap();
-                                json!({"metadata-location":table.metadata_location(),"metadata":table.metadata(),"config":{"s3.access-key-id":"temporary","s3.secret-access-key":"key","s3.session-token":"session"}})
+                                let mut metadata = json!(table.metadata());
+                                for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
+                                    snapshot["manifest-list"] = json!(format!(
+                                        "s3://fixture/{}.avro",
+                                        snapshot["snapshot-id"]
+                                    ));
+                                }
+                                json!({
+                                    "metadata-location":table.metadata_location(), "metadata":metadata,
+                                    "config":{
+                                        "s3.endpoint":endpoint, "s3.path-style-access":"true",
+                                        "s3.region":"us-east-1", "s3.access-key-id":"temporary",
+                                        "s3.secret-access-key":"key", "s3.session-token":"session",
+                                        "s3.disable-config-load":"true", "s3.disable-ec2-metadata":"true"
+                                    }
+                                })
                             }
                             _ => panic!("unexpected path {path}"),
                         },
@@ -149,6 +207,7 @@ impl Share {
             url,
             nested,
             lists,
+            signed_reads,
             revoked,
             server,
         }

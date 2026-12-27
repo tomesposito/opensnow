@@ -9,7 +9,8 @@ use the same SqlCatalog code path, LocalFsStorageFactory, and catalog schema
 V1, which supports table registration.
 
 SQLite is for local tests. Postgres is the v1 control plane basis described
-in SOLUTION_DESIGN.md Section 3.2 and D-03/D-05. Read-only shares use a separate REST client.
+in SOLUTION_DESIGN.md Section 3.2 and D-03/D-05. Read-only shares use
+a separate [Iceberg REST client](#shared-catalogs).
 The URI schemes postgres and postgresql select DollarNumeric binds because
 SQLx Any needs the catalog to rewrite placeholders to $1, $2, and so on.
 Other schemes use QMark, the SQLite convention. SQLx enables both drivers
@@ -267,19 +268,35 @@ one untouched singleton committed in one snapshot. These fixtures do not establi
 
 ## Shared catalogs
 
-This offline build supports a trusted Iceberg REST server on loopback
-and files on the same host. Only connect servers trusted to choose local
-file paths. HTTPS and cloud storage are unavailable in this build.
-The client requests vended credentials. The [spike](CATALOG-ATTACH-SPIKE.md)
-checks the load-table configuration and snapshot freshness.
+Use an HTTPS Iceberg REST catalog with S3 storage. Supply the URL,
+warehouse and one secret. The default mode exchanges a credential
+with scope `session:role:external`. Use `token` for a bearer token.
+The client checks the namespace list once and lists the tables before
+saving. A failed check leaves no connection. See the
+[HTTP and MCP instructions](MCP.md#read-a-shared-catalog).
+
+The client sends `X-Iceberg-Access-Delegation: vended-credentials`.
+OpenDAL reads objects with the temporary keys from the load-table
+response. The provider must supply flat `s3.access-key-id`,
+`s3.secret-access-key` and `s3.session-token` settings and a region.
+The service never falls back to host credentials. A provider that
+lists tables but omits keys on load cannot serve object reads.
+Encrypted tables and other cloud storage backends are unsupported.
+
+Only trusted loopback catalogs can use HTTP or read local files.
+They can choose files on the service host. Keep untrusted processes
+off that host. The [spike](CATALOG-ATTACH-SPIKE.md) checks both local
+files and signed object reads against one loopback server.
 
 Each tenant has its own catalog providers. The name must be a plain SQL
 identifier of up to 63 characters. It cannot be `ice`, `metrics` or the
 tenant namespace. Use `catalog.namespace.table` for reads. Native names
 keep their existing meaning. Nested names returned by the server appear
 in discovery only. The SQL guard refuses shared targets before checking
-write scope. The provider exposes only reads and loads the current
-snapshot for each statement. Refresh the list to see new tables.
+write scope. You can copy rows into a native table with
+`INSERT INTO events SELECT * FROM acme_share.db.events`. The provider
+exposes only reads and loads the current snapshot for each statement.
+Refresh the list to see new tables.
 
 Postgres stores each connection in `catalog_attaches`. Local mode uses
 `opensnow_catalog_attaches` in SQLite. Protect the database and backups.
