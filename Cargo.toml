@@ -31,6 +31,7 @@ subtle = "=2.6.1"
 sqlparser = { version = "=0.62.0", features = ["visitor"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+pulldown-cmark = { version = "=0.9.6", default-features = false }
 opensnow-mcp = { path = "crates/opensnow-mcp" }
 
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }

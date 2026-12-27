@@ -33,6 +33,7 @@ All versions below are exact workspace pins. Cargo.lock pins the rest.
 | sqlparser | 0.62.0 | crates.io | Apache-2.0 |
 | serde | 1.0.229 | crates.io | MIT OR Apache-2.0 |
 | serde_json | 1.0.154 | crates.io | MIT OR Apache-2.0 |
+| pulldown-cmark | 0.9.6 | crates.io | MIT |
 
 The opensnow crates use Apache-2.0. Serde and serde_json were promoted
 from transitive to direct dependencies in slice 1.9, issue #12, at the

@@ -1,5 +1,11 @@
 # Release notes
 
+## December 27, 2026
+
+### New
+
+- Open the [help center](/help) from the sign-in page or the top bar to read guides and release notes. You can read them without signing in.
+
 ## December 26, 2026
 
 ### New
