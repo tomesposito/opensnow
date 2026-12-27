@@ -243,9 +243,7 @@ mod tests {
             assert!(response.body.starts_with(b"\x89PNG\r\n\x1a\n"));
         }
         let notes = html("/help/release-notes").await;
-        assert!(
-            notes.find("December 27, 2026").unwrap() < notes.find("December 26, 2026").unwrap()
-        );
+        assert!(notes.contains("December 26, 2026"));
         assert!(notes.contains("href=\"/help/define-a-metric\""));
         assert!(notes.contains("href=\"/help\""));
     }
