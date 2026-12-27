@@ -1,0 +1,293 @@
+//! Public help is an explicit catalog. Request paths never touch the filesystem.
+use super::{json_response, Response};
+use pulldown_cmark::{html, Event, HeadingLevel, Parser, Tag};
+use serde_json::json;
+use std::fmt::Write;
+
+struct Guide {
+    slug: &'static str,
+    title: &'static str,
+    summary: &'static str,
+    source: &'static str,
+}
+
+const GROUPS: &[(&str, &[Guide])] = &[
+    ("Getting started", &[]),
+    ("Run a query", &[]),
+    (
+        "Define metrics",
+        &[Guide {
+            slug: "define-a-metric",
+            title: "Define a metric and get it certified",
+            summary: "Define a number once so every worksheet and agent uses it.",
+            source: include_str!("../../../../docs/help/define-a-metric.md"),
+        }],
+    ),
+    ("Share data", &[]),
+    ("Read usage and costs", &[]),
+];
+const NOTES: &str = include_str!("../../../../docs/help/release-notes.md");
+
+macro_rules! images {
+    ($($file:literal),*) => {
+        &[$((concat!("images/definitions/", $file),
+            include_bytes!(concat!("../../../../docs/help/images/definitions/", $file)) as &[u8])),*]
+    };
+}
+
+const IMAGES: &[(&str, &[u8])] = images!(
+    "01-empty.png",
+    "02-list.png",
+    "03-new.png",
+    "04-governed.png",
+    "05-worksheet.png",
+    "06-agent.png",
+    "07-draft.png",
+    "08-cap.png",
+    "09-session-ended.png",
+    "10-export.png"
+);
+
+fn wants_markdown(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("accept")
+            && value.split(',').any(|item| {
+                let mut parts = item.split(';').map(str::trim);
+                parts.next().unwrap().eq_ignore_ascii_case("text/markdown")
+                    && parts.all(|param| match param.split_once('=') {
+                        Some((key, q)) if key.eq_ignore_ascii_case("q") => {
+                            q.parse::<f32>().is_ok_and(|q| q > 0.0)
+                        }
+                        _ => true,
+                    })
+            })
+    })
+}
+
+pub(super) fn get(path: &str, headers: &[(String, String)]) -> Response {
+    if matches!(path, "/help" | "/help/") {
+        return page("Help", &index());
+    }
+    let name = path.strip_prefix("/help/").unwrap();
+    if let Some((_, bytes)) = IMAGES.iter().find(|(file, _)| *file == name) {
+        return Response {
+            status: 200,
+            content_type: "image/png",
+            body: (*bytes).into(),
+        };
+    }
+    let slug = name.strip_suffix(".md").unwrap_or(name);
+    let (title, source) = if slug == "release-notes" {
+        ("Release notes", NOTES)
+    } else if let Some(guide) = GROUPS
+        .iter()
+        .flat_map(|(_, guides)| *guides)
+        .find(|g| g.slug == slug)
+    {
+        (guide.title, guide.source)
+    } else {
+        return json_response(404, json!({"error": "not found"}));
+    };
+    if slug != name || wants_markdown(headers) {
+        return Response {
+            status: 200,
+            content_type: "text/markdown; charset=utf-8",
+            body: source.as_bytes().into(),
+        };
+    }
+    if slug == "release-notes" {
+        page(title, &notes())
+    } else {
+        let mut body = String::from("<div class=layout><nav class=side aria-label=Guides>");
+        for (group, guides) in GROUPS.iter().filter(|(_, guides)| !guides.is_empty()) {
+            write!(body, "<h2>{group}</h2>").unwrap();
+            for guide in *guides {
+                let current = if slug == guide.slug {
+                    "class=sel aria-current=page"
+                } else {
+                    ""
+                };
+                write!(
+                    body,
+                    r#"<a href="/help/{}" {current}>{}</a>"#,
+                    guide.slug, guide.title
+                )
+                .unwrap();
+            }
+        }
+        body.push_str("</nav><article class=article>");
+        html::push_html(&mut body, Parser::new(source).map(web_links));
+        body.push_str("</article></div>");
+        page(title, &body)
+    }
+}
+
+fn page(title: &str, body: &str) -> Response {
+    let content = format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} — opensnow</title><style>{}</style></head><body>
+<header class="topbar"><a class="logo" href="/"><span class="logo-mark">❄</span>opensnow</a>
+<a class="navtab active" href="/help">Help</a><span class="spacer"></span>
+<a href="/">← Back to opensnow</a></header>
+<main class="wrap">{body}</main></body></html>"#,
+        include_str!("help.css")
+    );
+    Response {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        body: content.into_bytes().into(),
+    }
+}
+
+fn index() -> String {
+    let mut body = String::from(
+        r#"<h1>How can we help?</h1>
+<p class="sub">Guides for the things people do in opensnow, in plain language.</p><div class="groups">"#,
+    );
+    for (group, guides) in GROUPS {
+        write!(body, "<section class=card><h2>{group}</h2>").unwrap();
+        if guides.is_empty() {
+            body.push_str("<p>No guides yet.</p>");
+        } else {
+            body.push_str("<ul>");
+            for guide in *guides {
+                write!(
+                    body,
+                    r#"<li><a href="/help/{}">{}</a><p>{}</p></li>"#,
+                    guide.slug, guide.title, guide.summary
+                )
+                .unwrap();
+            }
+            body.push_str("</ul>");
+        }
+        body.push_str("</section>");
+    }
+    body.push_str(r#"</div><div class="notes-link"><span><b>Release notes</b> — what changed, in plain language, newest first.</span>
+<a href="/help/release-notes">Read the release notes →</a></div>"#);
+    body
+}
+
+// Markdown links work in the repository. In HTML, prefer readable article
+// pages and keep related repository docs outside the public listener.
+fn web_links(mut event: Event<'_>) -> Event<'_> {
+    if let Event::Start(Tag::Link(_, url, _)) = &mut event {
+        if let Some(file) = url.strip_prefix("../") {
+            *url = format!("https://github.com/tomesposito/opensnow/blob/main/docs/{file}").into();
+        } else if let Some(slug) = url.strip_suffix(".md") {
+            *url = format!("/help/{slug}").into();
+        }
+    }
+    event
+}
+
+// Each level-two date starts a card. Keep headings, lists and text in Markdown.
+fn notes() -> String {
+    let mut body = String::new();
+    let mut in_entry = false;
+    let events = Parser::new(NOTES).map(web_links).flat_map(|event| {
+        let prefix = match event {
+            Event::Start(Tag::Heading(HeadingLevel::H2, ..)) => {
+                let before = if in_entry {
+                    "</section><section class=entry>"
+                } else {
+                    in_entry = true;
+                    r#"<p class="sub">What changed in opensnow, in plain language. Newest first.</p><section class=entry>"#
+                };
+                Some(Event::Html(before.into()))
+            }
+            _ => None,
+        };
+        prefix.into_iter().chain(std::iter::once(event))
+    });
+    html::push_html(&mut body, events);
+    if in_entry {
+        body.push_str("</section>");
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::route;
+    use std::{fs, path::Path};
+
+    async fn request(path: &str, accept: &str) -> Response {
+        route(None, "GET", path, &[("Accept".into(), accept.into())], &[]).await
+    }
+
+    async fn html(path: &str) -> String {
+        let response = request(path, "text/html").await;
+        assert_eq!(response.status, 200, "{path}");
+        assert_eq!(response.content_type, "text/html; charset=utf-8");
+        String::from_utf8(response.body.into_owned()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_pages_and_screenshots() {
+        let index = html("/help").await;
+        for (group, _) in GROUPS {
+            assert!(index.contains(group));
+        }
+        let guide = html("/help/define-a-metric").await;
+        assert!(guide.contains("<h1>Define a metric and get it certified</h1>"));
+        assert!(guide.contains("Back to opensnow"));
+        assert!(guide.contains("<ol>"));
+        assert!(guide.contains("Last updated December 26, 2026"));
+        assert!(guide.contains("src=\"images/definitions/02-list.png\""));
+        for image in guide.split("src=\"").skip(1) {
+            let url = image.split('"').next().unwrap();
+            let response = request(&format!("/help/{url}"), "").await;
+            assert_eq!(response.content_type, "image/png");
+            assert!(response.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+        let notes = html("/help/release-notes").await;
+        assert!(notes.contains("December 26, 2026"));
+        assert!(notes.contains("href=\"/help/define-a-metric\""));
+        assert!(notes.contains("href=\"/help\""));
+    }
+
+    #[tokio::test]
+    async fn only_catalog_paths_are_public() {
+        for path in [
+            "/help/unknown",
+            "/help/unknown.md",
+            "/help/../",
+            "/help/../WORKSHEETS-UI.md",
+            "/help/%2e%2e%2fCargo.toml",
+            "/help/images/",
+            "/help/images/../release-notes",
+            "/help//help/define-a-metric",
+            "/api/tables",
+        ] {
+            assert_eq!(request(path, "text/markdown").await.status, 404, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_markdown_file_is_linked_and_served_verbatim() {
+        let index = html("/help").await;
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/help");
+        for entry in fs::read_dir(docs).unwrap() {
+            let file = entry.unwrap().path();
+            if file.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let path = format!("/help/{}", file.file_stem().unwrap().to_str().unwrap());
+            assert!(
+                index.contains(&format!("href=\"{path}\"")),
+                "orphan: {path}"
+            );
+            html(&path).await;
+            for response in [
+                request(&format!("{path}.md"), "").await,
+                request(&path, "text/plain, Text/Markdown; charset=utf-8").await,
+            ] {
+                assert_eq!(response.status, 200);
+                assert_eq!(response.content_type, "text/markdown; charset=utf-8");
+                assert_eq!(response.body.as_ref(), fs::read(&file).unwrap());
+            }
+        }
+    }
+}

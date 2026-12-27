@@ -14,6 +14,7 @@ iceberg.workspace = true
 iceberg-datafusion.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+pulldown-cmark.workspace = true
 sqlparser.workspace = true
 uuid.workspace = true
 sqlx.workspace = true

@@ -5,7 +5,7 @@
 //!   --local <dir>     local database directory (default ./opensnow-local)
 //!   --cost-cap <n>    per-database cost cap in engine cost units
 //!   --pg <addr>       hosted PostgreSQL wire transport
-//!   --http <addr>     hosted HTTP transport
+//!   --http <addr>     hosted HTTP transport, or help only with --local
 //! Both hosted transports need
 //!                     OPENSNOW_CONTROL_DATABASE_URL (postgres URI) and
 //!                     OPENSNOW_WAREHOUSE (local warehouse path)
@@ -31,7 +31,8 @@ async fn main() -> Result<(), BoxError> {
     if args.iter().any(|arg| arg == "--pg") && pg.as_ref().is_none_or(|addr| addr.starts_with("--")) {
         return Err("--pg requires a listen address".into());
     }
-    if http.is_some() || pg.is_some() {
+    let local_dir = flag("--local");
+    if (http.is_some() && local_dir.is_none()) || pg.is_some() {
         let tls = if pg.is_some() {
             match (std::env::var_os("OPENSNOW_PG_TLS_CERT"), std::env::var_os("OPENSNOW_PG_TLS_KEY")) {
                 (Some(cert), Some(key)) => Some(Arc::new(load_tls_config(cert.as_ref(), key.as_ref())?)),
@@ -69,10 +70,24 @@ async fn main() -> Result<(), BoxError> {
         return Ok(());
     }
 
-    let dir = flag("--local").unwrap_or_else(|| "opensnow-local".into());
+    let dir = local_dir.unwrap_or_else(|| "opensnow-local".into());
     let cap = flag("--cost-cap").and_then(|v| v.parse::<u64>().ok());
     let db = LocalDb::open(dir, cap).await?;
     let server = McpServer::local(db);
+    if let Some(addr) = http {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        eprintln!("opensnow help listening on http://{}/help", listener.local_addr()?);
+        let help = async {
+            opensnow_mcp::http::serve_help(listener).await?;
+            Ok::<_, BoxError>(())
+        };
+        tokio::try_join!(help, stdio(server))?;
+        return Ok(());
+    }
+    stdio(server).await
+}
+
+async fn stdio(server: McpServer) -> Result<(), BoxError> {
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdout = tokio::io::stdout();

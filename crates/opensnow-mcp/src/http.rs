@@ -1,11 +1,13 @@
 //! HTTP transport for the hosted control plane. This is the transport
 //! the worksheets UI (issue #11) builds on, plus the hosted MCP
 //! endpoint. Minimal HTTP/1.1: one request per connection, JSON in and
-//! out, Bearer token auth from the control plane. The one exception is
-//! the UI itself: `GET /` serves a single static HTML page with no
-//! external assets. No TLS here; a hosted deploy terminates TLS in
+//! out, Bearer token auth from the control plane. The UI and embedded help center
+//! are public. Local stdio sessions can serve help alone. No TLS here; a hosted deploy terminates TLS in
 //! front of this listener.
 
+mod help;
+
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use opensnow_control::{ControlError, ControlPlane};
@@ -52,11 +54,11 @@ fn bearer(headers: &[(String, String)]) -> Option<&str> {
 struct Response {
     status: u16,
     content_type: &'static str,
-    body: String,
+    body: Cow<'static, [u8]>,
 }
 
 fn json_response(status: u16, value: Value) -> Response {
-    Response { status, content_type: "application/json", body: value.to_string() }
+    Response { status, content_type: "application/json", body: value.to_string().into_bytes().into() }
 }
 
 fn error_response(error: &ControlError) -> Response {
@@ -95,9 +97,16 @@ async fn refresh_tile(
     }))
 }
 
-async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Response {
+async fn route(server: Option<&HttpServer>, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Response {
+    if method == "GET" && (path == "/help" || path.starts_with("/help/")) {
+        return help::get(path, headers);
+    }
+    let Some(server) = server else {
+        if method == "GET" && path == "/" { return help::get("/help", headers); }
+        return json_response(404, json!({"error": "not found"}));
+    };
     if matches!((method, path), ("GET", "/") | ("GET", "/ui")) {
-        return Response { status: 200, content_type: "text/html; charset=utf-8", body: UI_HTML.to_string() };
+        return Response { status: 200, content_type: "text/html; charset=utf-8", body: UI_HTML.as_bytes().into() };
     }
     let asset = match (method, path) {
         ("GET", "/assets/vega.js") => Some(include_str!("../../../vendor/vega/vega.min.js")),
@@ -108,7 +117,7 @@ async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String
         _ => None,
     };
     if let Some(asset) = asset {
-        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: asset.into() };
+        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: asset.as_bytes().into() };
     }
     if let ["", "api", "dashboards", id] | ["", "api", "chart-spec", id] = path.split('/').collect::<Vec<_>>().as_slice() {
         if method == "GET" {
@@ -237,7 +246,7 @@ async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String
         ("GET", "/api/definitions/export") => {
             let Some(token) = bearer(headers) else { return auth_failed(); };
             match server.plane.export_definitions(token).await {
-                Ok(body) => Response { status: 200, content_type: "text/plain; charset=utf-8", body },
+                Ok(body) => Response { status: 200, content_type: "text/plain; charset=utf-8", body: body.into_bytes().into() },
                 Err(e) => error_response(&e),
             }
         }
@@ -417,7 +426,7 @@ async fn route(server: &HttpServer, method: &str, path: &str, headers: &[(String
     }
 }
 
-async fn handle(server: &Arc<HttpServer>, mut stream: TcpStream) {
+async fn handle(server: Option<&HttpServer>, mut stream: TcpStream) {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -458,17 +467,28 @@ async fn handle(server: &Arc<HttpServer>, mut stream: TcpStream) {
     body.truncate(content_length);
     let response = route(server, &method, &path, &headers, &body).await;
     let reason = match response.status { 200 => "OK", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", _ => "Internal Server Error" };
-    let wire = format!("HTTP/1.1 {} {reason}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", response.status, response.content_type, response.body.len(), response.body);
-    let _ = stream.write_all(wire.as_bytes()).await;
+    let vary = if path.starts_with("/help/") { "vary: Accept\r\n" } else { "" };
+    let wire = format!("HTTP/1.1 {} {reason}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n{vary}\r\n", response.status, response.content_type, response.body.len());
+    if stream.write_all(wire.as_bytes()).await.is_ok() {
+        let _ = stream.write_all(&response.body).await;
+    }
     let _ = stream.shutdown().await;
 }
 
 /// Serves until the listener is dropped or the process stops.
 pub async fn serve(listener: TcpListener, server: HttpServer) -> std::io::Result<()> {
-    let server = Arc::new(server);
+    listen(listener, Some(Arc::new(server))).await
+}
+
+/// Local mode exposes only the public help routes, with no control plane.
+pub async fn serve_help(listener: TcpListener) -> std::io::Result<()> {
+    listen(listener, None).await
+}
+
+async fn listen(listener: TcpListener, server: Option<Arc<HttpServer>>) -> std::io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let shared = server.clone();
-        tokio::spawn(async move { handle(&shared, stream).await; });
+        tokio::spawn(async move { handle(shared.as_deref(), stream).await; });
     }
 }
