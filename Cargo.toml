@@ -14,6 +14,8 @@ arrow = "=58.4.1"
 iceberg = "=0.11.0"
 iceberg-datafusion = "=0.11.0"
 iceberg-catalog-sql = "=0.11.0"
+iceberg-catalog-rest = "=0.11.0"
+iceberg-storage-opendal = "=0.11.0"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 futures = "=0.3.34"
 tempfile = "=3.27.0"

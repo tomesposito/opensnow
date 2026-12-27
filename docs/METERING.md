@@ -66,7 +66,9 @@ execution, and queries the cost cap aborts mid-stream.
 
 Calls rejected before that point leave no record, because no query
 executed: an unknown tenant, admission denied by a full queue, or the
-cost cap already exhausted at the pre-execution check.
+cost cap already exhausted at the pre-execution check for native queries.
+A shared read refused at that check records `cost_cap_exceeded` with zero
+rows and zero cost. Its SQL includes the shared catalog name.
 
 A successful query's response carries its record's sequence number,
 bytes returned, vCPU-seconds, and dollars, so the cost of a query is

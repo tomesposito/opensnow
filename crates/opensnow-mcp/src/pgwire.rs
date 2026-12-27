@@ -317,7 +317,7 @@ impl Session {
                     self.statements.remove("");
                     self.portals.remove("");
                 }
-                let prepared = Prepared::parse(query, &self.principal)?;
+                let prepared = Prepared::parse(query, &self.principal, &plane.attach_names(&self.principal).await?)?;
                 if usize::from(count) > prepared.parameter_count() {
                     return Err(Error::protocol());
                 }

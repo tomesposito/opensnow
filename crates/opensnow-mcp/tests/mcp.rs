@@ -427,7 +427,7 @@ async fn definition_mcp_parity_and_single_receipt() -> TestResult {
     let mut results = vec![];
     for (server, auth) in [(&hosted, Some(admin.token.as_str())), (&local, None)] {
         let tools = rpc(server, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), auth).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
         for sql in [CREATE, INSERT] {
             let out = call(server, "execute_write", json!({"sql": sql}), auth).await;
             assert_eq!(out["definitions_used"], json!([]), "{out}");
@@ -501,4 +501,202 @@ async fn local_definitions_survive_reopen_and_invalid_saves() -> TestResult {
     db.delete_definition("payroll").await?;
     assert!(db.list_definitions().await?.is_empty());
     Ok(())
+}
+
+#[path = "support/share.rs"]
+mod share;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_catalog_funnel() -> TestResult {
+    let Some(fx) = setup("shared").await? else {
+        return Ok(());
+    };
+    let share = share::Share::start().await;
+    let owner = fx
+        .plane
+        .provision_tenant("owner", "admin", "pass", None, None)
+        .await?;
+    let other = fx
+        .plane
+        .provision_tenant("other", "admin", "pass", None, None)
+        .await?;
+    let read = fx
+        .plane
+        .issue_token(
+            &owner.tenant.id,
+            &owner.admin_user.id,
+            vec![opensnow_control::TokenScope::Read],
+            None,
+        )
+        .await?;
+    let token = owner.token.as_str();
+    let hosted = McpServer::hosted(fx.plane.clone());
+    let temp = tempfile::tempdir()?;
+    let local = McpServer::local(LocalDb::open(temp.path(), None).await?);
+    let sql = "SELECT id FROM shared.db.events";
+    let table = "shared.db.events";
+    assert!(
+        call_err(&hosted, "attach_catalog", share.args(), Some(&read.token))
+            .await
+            .contains("write scope")
+    );
+    for (server, auth) in [(&local, None), (&hosted, Some(token))] {
+        let mut bad = share.args();
+        bad["secret"] = json!("wrong-pass");
+        let error = call_err(server, "attach_catalog", bad, auth).await;
+        assert_eq!(error, "authentication failed");
+        assert_eq!(
+            call(server, "list_attached_catalogs", json!({}), auth).await["attaches"],
+            json!([])
+        );
+        let result = call(server, "attach_catalog", share.args(), auth).await;
+        assert_eq!(result["namespaces"], 1, "{result}");
+        assert_eq!(result["tables"], 1);
+        let list = call(server, "list_attached_catalogs", json!({}), auth).await;
+        assert_eq!(list["attaches"][0]["expires_at"], "2027-01-02");
+        assert!(!list.to_string().contains("secret") && !list.to_string().contains("fixture-pass"));
+        assert_eq!(
+            call(server, "list_tables", json!({}), auth).await["external"],
+            json!([table])
+        );
+        let detail = call(server, "describe_table", json!({"table":table}), auth).await;
+        assert_eq!(detail["external"], true);
+        assert_eq!(detail["source_catalog"], "shared");
+        assert!(detail["current_snapshot"].is_string());
+        assert_eq!(
+            call(server, "search_schema", json!({"query":"events"}), auth).await["matches"][0]
+                ["external"],
+            true
+        );
+        let rows = call(server, "query", json!({"sql":sql}), auth).await;
+        assert_eq!(rows["rows"], json!([["1"]]), "{rows}");
+        let records = call(server, "cost_records", json!({}), auth).await;
+        assert_eq!(records["records"].as_array().unwrap().len(), 1);
+        assert!(records["records"][0]["sql"]
+            .as_str()
+            .unwrap()
+            .contains(table));
+        assert_eq!(
+            call(server, "sample_rows", json!({"table":table}), auth).await["rows"],
+            rows["rows"]
+        );
+        assert!(call_err(
+            server,
+            "execute_write",
+            json!({"sql":"DELETE FROM shared.db.events"}),
+            auth
+        )
+        .await
+        .contains("read-only"));
+        for stmt in [
+            "CREATE TABLE copied (id BIGINT)",
+            "INSERT INTO copied SELECT * FROM shared.db.events",
+        ] {
+            assert_eq!(
+                call_err(server, "execute_write", json!({"sql":stmt}), auth).await,
+                ""
+            );
+        }
+        assert_eq!(
+            call(
+                server,
+                "query",
+                json!({"sql":"SELECT id FROM copied"}),
+                auth
+            )
+            .await["rows"],
+            rows["rows"]
+        );
+    }
+    assert!(fx.plane.list_tables(&other.token).await?.is_empty());
+    assert!(matches!(
+        fx.plane.describe_table(&other.token, table).await,
+        Err(opensnow_control::ControlError::NotFound)
+    ));
+    assert!(fx
+        .plane
+        .execute_authenticated(&other.token, sql)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("outside"));
+    assert!(fx
+        .plane
+        .execute_authenticated(&read.token, "DELETE FROM shared.db.events")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("read-only"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(serve(listener, HttpServer::new(fx.plane.clone())));
+    let req = |method: &str, path: &str, body: Value| {
+        format!(
+        "{method} {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+        body.to_string().len(), body)
+    };
+    for action in ["delete", "create", "refresh"] {
+        let (path, body) = if action == "create" {
+            ("/api/attaches".into(), share.args())
+        } else {
+            (format!("/api/attaches/{action}"), json!({"name":"shared"}))
+        };
+        let (status, body) = http_request(addr, &req("POST", &path, body)).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let count = fx.plane.cost_records(token).await?.len();
+    let request = req("POST", "/api/execute", json!({"sql":sql}));
+    assert_eq!(http_request(addr, &request).await.1["rows"], json!([["1"]]));
+    assert_eq!(fx.plane.cost_records(token).await?.len(), count + 1);
+    share
+        .revoked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        http_request(addr, &request).await,
+        (401, json!({"error":"authentication failed"}))
+    );
+    let records = fx.plane.cost_records(token).await?;
+    assert_eq!(records.len(), count + 2);
+    assert_eq!(records.last().unwrap().status.as_str(), "failed");
+    assert!(!format!("{records:?}").contains("fixture-pass"));
+    let list = http_request(addr, &req("GET", "/api/attaches", json!({})))
+        .await
+        .1;
+    assert_eq!(list["attaches"][0]["status"], "access failed");
+    assert!(!list.to_string().contains("fixture-pass"));
+    share
+        .revoked
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fx.plane.update_cost_cap(&owner.tenant.id, Some(0)).await?;
+    assert_eq!(http_request(addr, &request).await.0, 403);
+    let records = fx.plane.cost_records(token).await?;
+    assert_eq!(records.len(), count + 3);
+    assert_eq!(records.last().unwrap().status.as_str(), "cost_cap_exceeded");
+    assert_eq!(
+        call(
+            &hosted,
+            "detach_catalog",
+            json!({"name":"shared"}),
+            Some(token)
+        )
+        .await["detached"],
+        "shared"
+    );
+    assert!(fx
+        .plane
+        .execute_authenticated(token, sql)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("outside"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM catalog_attaches WHERE tenant_id=$1")
+            .bind(&owner.tenant.id)
+            .fetch_one(fx.plane.store().pool())
+            .await?,
+        0
+    );
+    task.abort();
+    fx.teardown().await
 }

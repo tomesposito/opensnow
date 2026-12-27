@@ -800,3 +800,32 @@ async fn metrics_resolve_on_simple_and_prepared_execution() -> TestResult {
     assert!(costs[1].sql.as_ref().unwrap().contains("SELECT 43 AS n"));
     fixture.finish().await
 }
+
+#[path="support/share.rs"] mod share;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_simple_and_extended() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else { return Ok(()); };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let share = share::Share::start().await;
+    fixture.plane.catalogs(&tenant.token, opensnow_control::attaches::Action::create(&share.args())?).await?;
+    let listener = fixture.listener(None).await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    let probe = "SELECT c.relname, c.oid FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ORDER BY c.relname";
+    assert!(texts(&client.query(probe).await?).is_empty());
+    let sql = "SELECT id FROM shared.db.events";
+    assert_eq!(texts(&client.query(sql).await?), ["1"]);
+    let mut parse = vec![0];
+    push_string(&mut parse, sql);
+    parse.extend(0u16.to_be_bytes());
+    client.send(b'P', &parse).await?;
+    client.send(b'B', &[0; 8]).await?;
+    client.send(b'E', &[0; 5]).await?;
+    client.send(b'S', &[]).await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["1"]);
+    let costs = fixture.plane.cost_records(&tenant.token).await?;
+    assert_eq!(costs.len(), 2);
+    assert!(costs.iter().all(|r|r.sql.as_ref().unwrap().contains("shared.db.events")));
+    fixture.finish().await
+}

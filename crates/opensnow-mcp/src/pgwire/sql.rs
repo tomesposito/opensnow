@@ -6,7 +6,7 @@ use std::ops::Range;
 use arrow::array::UInt64Array;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
-use opensnow_control::{definitions::guard_prepared_sql, ControlPlane, Principal};
+use opensnow_control::{definitions::guard_prepared_with_attaches, ControlPlane, Principal};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, Statement, Value,
 };
@@ -77,7 +77,7 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-    pub fn parse(sql: &str, principal: &Principal) -> Result<Self> {
+    pub fn parse(sql: &str, principal: &Principal, attaches: &[String]) -> Result<Self> {
         let (statements, lexed) = split(sql);
         lexed?;
         let query = match statements.as_slice() {
@@ -102,7 +102,7 @@ impl Prepared {
             }
         }
         if classify(query, &tokens)?.is_none() {
-            guard_prepared_sql(&principal.namespace, &warehouse_sql(query)?)?;
+            guard_prepared_with_attaches(&principal.namespace, &warehouse_sql(query)?, attaches)?;
         }
         Ok(Self {
             query: query.into(),

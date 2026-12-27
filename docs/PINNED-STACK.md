@@ -19,6 +19,10 @@ All versions below are exact workspace pins. Cargo.lock pins the rest.
 | arrow | 58.4.1 | crates.io | Apache-2.0 |
 | iceberg | 0.11.0 | vendor/iceberg-0.11.0 | Apache-2.0 |
 | iceberg-datafusion | 0.11.0 | crates.io | Apache-2.0 |
+| iceberg-catalog-rest | 0.11.0 | crates.io | Apache-2.0 |
+| iceberg-storage-opendal | 0.11.0 | workspace pin only, unavailable offline | Apache-2.0 per approved design |
+| reqwest | 0.12.28 | crates.io | MIT OR Apache-2.0 |
+| async-trait | 0.1.92 | crates.io | MIT OR Apache-2.0 |
 | iceberg-catalog-sql | 0.11.0 | crates.io | Apache-2.0 |
 | tokio | 1.54.1 | crates.io | MIT |
 | futures | 0.3.34 | crates.io | MIT OR Apache-2.0 |
@@ -282,3 +286,17 @@ catalog, 5 maintenance, 11 writer, and 1 combined stack. There were 0
 failures and 0 ignored tests. The control integration tests ran against
 throwaway Postgres databases on localhost:5433, and the provisioning
 test measured 0.20 seconds end to end.
+
+## REST client license check (D-04)
+
+On December 27, 2026, the Linux Cargo metadata graph rooted at
+`iceberg-catalog-rest` contained 294 packages including the client.
+All had license metadata. Each permitted Apache, MIT, BSD, ISC,
+Unicode-3.0, Zlib or CC0 terms, alone or in combination.
+The client was the only new package in Cargo.lock. It uses the
+vendored Iceberg patch. reqwest was already locked. The tree retains
+rustls 0.23.46 and has no native-tls or OpenSSL dependency.
+
+The offline cache lacks OpenDAL and the reqwest HTTPS adapter.
+The OpenDAL pin is unused. Its transitive license review and the
+HTTPS check are still open. The REST client currently uses HTTP on loopback.

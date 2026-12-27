@@ -49,7 +49,14 @@
   .side{border-right:1px solid var(--line);background:#f8fafc;padding:12px;overflow:auto}
   .side h4{margin:8px 4px 6px;font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--mut2)}
   .search{display:flex;gap:6px;margin-bottom:10px}
-  .tree{font-size:13px}
+  .tree{font-size:13px;overflow-wrap:anywhere}
+  #section-navigate{grid-template-columns:minmax(230px,25%) 1fr}
+  #share-editor{width:min(520px,calc(100% - 32px));padding:24px}
+  #share-editor .sub{margin:4px 0 10px}
+  #share-editor .toolbar{justify-content:flex-end;margin-bottom:0}
+  .share-card{padding:12px 14px;margin:0 0 14px;border:1px solid var(--line);border-radius:10px;background:white}
+  .share-card .toolbar{margin:0 0 4px}
+  .share-mark{display:block;color:var(--brand-d);font-size:12px;margin-top:3px}
   .tree .trow{padding:6px 8px;border-radius:6px;color:#334155;cursor:pointer;display:flex;justify-content:space-between;gap:8px}
   .tree .trow:hover{background:#eef2f7}
   .tree .trow.sel{background:var(--brand-l);color:var(--brand-d);font-weight:600}
@@ -211,8 +218,12 @@
       </div>
       <div id="search-results" class="sub"></div>
       <div class="tree" id="tree"></div>
+      <div class="toolbar"><button id="share-open" class="btn primary hidden">Attach a catalog</button></div>
+      <p class="sub" id="share-hint"></p>
     </div>
     <div class="main" id="navigate-main">
+      <div id="share-list"></div>
+      <div id="share-message" role="status" class="sub"></div>
       <div id="catalog-empty" class="empty hidden">
         <h3>Your warehouse is empty</h3>
         <p>This tenant has no tables yet. Load a file or create a table, and it will show up here with its columns and sample rows. Nothing is pre-filled.</p>
@@ -320,6 +331,33 @@
     <p class="panel red hidden" id="dashboard-error" role="alert"></p>
   </section>
 
+  <dialog class="analytics-dialog" id="share-editor" aria-labelledby="share-title">
+    <form id="share-form" autocomplete="off">
+      <h2 id="share-title">Attach a shared catalog</h2>
+      <p class="sub">Pick a name to use in queries as <code>name.namespace.table</code>.</p>
+      <label for="share-name">Name</label>
+      <input class="input" id="share-name" name="name" required pattern="[A-Za-z_][A-Za-z0-9_]{0,62}">
+      <p class="sub">Use letters, numbers and underscores. The names ice and metrics are reserved.</p>
+      <label for="share-url">Catalog address</label>
+      <input class="input" type="url" name="url" id="share-url" required>
+      <label for="share-warehouse">Catalog name</label>
+      <input class="input" id="share-warehouse" name="warehouse" required>
+      <label for="share-secret">Token</label>
+      <input class="input" id="share-secret" name="secret" type="password" autocomplete="new-password" required>
+      <p class="sub">We never show this token again. To replace it, detach and attach again.</p>
+      <label for="share-mode">Sign-in style</label>
+      <select class="input" name="auth_mode" id="share-mode">
+        <option value="credential">Provider credential</option>
+        <option value="token">Ready-made token</option>
+      </select>
+      <label for="share-expiry">Token expires (optional)</label>
+      <input class="input" id="share-expiry" name="expires_at" type="date">
+      <p class="alert green">Shared tables are read-only. Your queries leave the provider’s data unchanged.</p>
+      <div role="alert" id="share-error"></div>
+      <div class="toolbar"><button type="button" class="btn" id="share-cancel">Cancel</button>
+        <button type="submit" id="share-submit" class="btn primary">Attach</button></div>
+    </form>
+  </dialog>
   <dialog id="dashboard-editor" class="analytics-dialog">
     <form id="dashboard-form">
       <h2 id="dashboard-editor-title">New dashboard</h2>
@@ -428,6 +466,8 @@ async function api(method, path, body) {
 // State 10: a 401 after sign-in ends the session with the same opaque
 // message as a failed sign-in. No data is shown.
 function sessionEnded() {
+  $("share-editor").close();
+  $("share-form").reset();
   token = "";
   sessionStorage.removeItem("osn_token");
   sessionInfo = null;
@@ -445,7 +485,23 @@ $("btn-session-signin").onclick = () => location.reload();
 
 async function callApi(method, path, body) {
   try { return await api(method, path, body); }
-  catch (e) { if (e.status === 401) { sessionEnded(); } throw e; }
+  catch (e) {
+    if (e.status === 401) {
+      // A provider can refuse its own token while our session is still valid.
+      if (path === "/api/execute" || path === "/api/describe" || path.startsWith("/api/attaches")) {
+        let active = false;
+        try { await api("GET", "/api/session"); active = true; } catch (_) {}
+        if (active) {
+          e.message = "Access failed. Check the catalog address and token. If the token expired, ask for a new one and attach again.";
+          e.status = 403;
+          if (path !== "/api/attaches") loadShares();
+          throw e;
+        }
+      }
+      sessionEnded();
+    }
+    throw e;
+  }
 }
 
 function showApp() {
@@ -499,6 +555,8 @@ $("mode-toggle").addEventListener("click", (ev) => {
 });
 
 $("btn-signout").addEventListener("click", () => {
+  $("share-editor").close();
+  $("share-form").reset();
   token = "";
   sessionStorage.removeItem("osn_token");
   sessionInfo = null;
@@ -520,6 +578,7 @@ document.querySelectorAll(".navtab").forEach((tab) => {
     if (view === "dashboards") loadDashboards();
     else leaveDashboards();
     if (view === "history") loadHistory();
+    if (view === "navigate") loadTables();
   });
 });
 
@@ -528,7 +587,69 @@ function switchView(view) {
 }
 
 /* Navigate */
+$("share-open").onclick = () => {
+  $("share-error").textContent = "";
+  $("share-editor").showModal();
+};
+$("share-cancel").onclick = () => $("share-editor").close();
+$("share-editor").onclose = () => $("share-form").reset();
+$("share-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const fields = Object.fromEntries(new FormData(event.target));
+  if (!fields.expires_at) delete fields.expires_at;
+  $("share-submit").disabled = true;
+  $("share-secret").value = "";
+  try {
+    const data = await callApi("POST", "/api/attaches", fields);
+    $("share-editor").close();
+    await loadTables();
+    $("share-message").textContent = "Attached " + data.attached + ". Namespaces: " + data.namespaces + " · Tables: " + data.tables;
+  } catch (e) { $("share-error").textContent = e.message; }
+  finally { $("share-submit").disabled = false; }
+};
+
+async function loadShares() {
+  const writable = sessionInfo?.scopes.includes("write");
+  $("share-open").classList.toggle("hidden", !writable);
+  let data;
+  try { data = await callApi("GET", "/api/attaches"); } catch (e) { return; }
+  $("share-hint").textContent = data.attaches.length ? "" : writable
+    ? "Someone shared data with you? Have their catalog address, catalog name and token ready."
+    : "Sign in with a write token to attach a shared catalog.";
+  $("share-list").replaceChildren();
+  for (const item of data.attaches) {
+    const card = document.createElement("div");
+    card.className = "share-card";
+    const failed = item.status === "access failed";
+    card.innerHTML = '<div class="toolbar"><b>' + esc(item.name) +
+      '</b><span class="pill">External · read-only</span><span class="spacer"></span></div>' +
+      '<div class="sub">Catalog ' + esc(item.warehouse) + ' · List refreshed ' + esc(item.last_refresh_at) +
+      (item.expires_at ? ' · Token expires ' + esc(item.expires_at) : '') + '</div>' +
+      (failed ? '<div class="alert red"><b>Access failed.</b> Ask the provider for a new token, then detach and attach again.</div>' : '');
+    if (writable) {
+      for (const [action, label] of [["refresh", "Refresh list"], ["delete", "Detach"]]) {
+        const button = document.createElement("button");
+        button.className = "btn small";
+        button.textContent = label;
+        button.onclick = async () => {
+          if (action === "delete" && !confirm("Detach " + item.name + "? This removes the saved token and shared table names. The provider’s data and your query history stay unchanged.")) return;
+          button.disabled = true;
+          try {
+            await callApi("POST", "/api/attaches/" + action, {name:item.name});
+            await loadTables();
+          } catch (e) { $("share-message").textContent = e.message; }
+          finally { button.disabled = false; }
+        };
+        card.firstChild.appendChild(button);
+      }
+    }
+    $("share-list").appendChild(card);
+  }
+}
+
 async function loadTables() {
+  $("share-message").textContent = "";
+  await loadShares();
   let data;
   try { data = await callApi("GET", "/api/tables"); } catch (e) { return; }
   tablesCache = data.tables || [];
@@ -537,7 +658,9 @@ async function loadTables() {
   tablesCache.forEach((name) => {
     const row = document.createElement("div");
     row.className = "trow";
-    row.innerHTML = "<span>&#128196; " + esc(name) + "</span>";
+    row.innerHTML = name.includes(".")
+      ? '<span>' + esc(name) + '<span class="share-mark">External · read-only</span></span>'
+      : "<span>&#128196; " + esc(name) + "</span>";
     row.addEventListener("click", () => openTable(name, row));
     tree.appendChild(row);
   });
@@ -554,12 +677,20 @@ async function openTable(name, rowEl) {
   $("catalog-pick").classList.add("hidden");
   $("table-detail").classList.remove("hidden");
   $("td-name").textContent = name;
-  $("td-meta").textContent = "Table in your namespace. Columns from the catalog.";
+  $("td-meta").textContent = name.includes(".") ? "External · read-only" : "Table in your namespace. Columns from the catalog.";
+  $("td-sample").replaceChildren();
+  $("td-sample-note").classList.add("hidden");
   try {
     const data = await callApi("POST", "/api/describe", { table: name });
+    if (data.external) $("td-meta").textContent = "External · read-only · Source catalog " + data.source_catalog +
+      " · Current snapshot " + (data.current_snapshot || "none");
     $("td-columns").innerHTML = (data.columns || []).map((c) =>
       "<tr><td class='mono'>" + esc(c.name) + "</td><td class='mono'>" + esc(c.data_type) + "</td></tr>").join("");
   } catch (e) { $("td-columns").innerHTML = "<tr><td colspan='2'>" + esc(e.message) + "</td></tr>"; }
+  if (name.split(".").length > 3) {
+    $("td-sample").textContent = "Nested namespaces are available for browsing only.";
+    return;
+  }
   // State 3 sample rows, Q4: through the existing execute path.
   try {
     const result = await callApi("POST", "/api/execute", { sql: "SELECT * FROM " + name + " LIMIT 5" });
@@ -592,7 +723,7 @@ async function doSearch() {
     const matches = data.matches || [];
     if (!matches.length) { box.textContent = "No matches in your catalog."; return; }
     box.innerHTML = matches.map((m) =>
-      "Match: <b>" + esc(m.table) + "</b>" + (m.columns.length ? " (columns: " + m.columns.map(esc).join(", ") + ")" : "")).join("<br>");
+      "Match: <b>" + esc(m.table) + "</b>" + (m.external ? " · External" : "") + (m.columns.length ? " (columns: " + m.columns.map(esc).join(", ") + ")" : "")).join("<br>");
   } catch (e) { box.textContent = e.message; }
 }
 $("btn-search").addEventListener("click", doSearch);

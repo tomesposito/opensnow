@@ -311,11 +311,15 @@ pub async fn resolve_metrics(
 }
 
 pub fn guard_prepared_sql(namespace: &str, sql: &str) -> Result<()> {
+    guard_prepared_with_attaches(namespace, sql, &[])
+}
+
+pub fn guard_prepared_with_attaches(namespace: &str, sql: &str, attaches: &[String]) -> Result<()> {
     if sql.to_ascii_lowercase().contains("metrics") {
         let (shape, _) = expand(sql, None)?;
-        guard_sql(namespace, &shape)?;
+        crate::service::guard_sql_with_attaches(namespace, &shape, attaches)?;
     } else {
-        guard_sql(namespace, sql)?;
+        crate::service::guard_sql_with_attaches(namespace, sql, attaches)?;
     }
     Ok(())
 }

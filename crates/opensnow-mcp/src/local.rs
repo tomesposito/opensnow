@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use iceberg::NamespaceIdent;
 use iceberg_datafusion::IcebergCatalogProvider;
-use opensnow_control::{guard_sql, uses_storage_writer, Access, CostRecord, Definition, MetricRef, QueryResult};
+use opensnow_control::{service::guard_sql_with_attaches, attaches::{Registry, Action}, uses_storage_writer, Access, CostRecord, Definition, MetricRef, QueryResult};
 use opensnow_control::definitions::resolve_metrics;
 use opensnow_engine::{EngineService, ResourceGroup, TenantCostSummary};
 use opensnow_storage::{CatalogConfig, StorageCatalog};
@@ -20,6 +20,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 struct LocalEngine {
     service: EngineService,
+    shares: Registry,
     refs: std::collections::HashMap<u64, Vec<MetricRef>>,
 }
 
@@ -60,6 +61,15 @@ impl LocalDb {
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, sql_text TEXT NOT NULL, chart_spec TEXT, latest_tile_result TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );
+             CREATE TABLE IF NOT EXISTS opensnow_catalog_attaches (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE, catalog_url TEXT NOT NULL, warehouse TEXT NOT NULL,
+                 auth_mode TEXT NOT NULL, secret TEXT NOT NULL, scope TEXT NOT NULL,
+                 expires_at TEXT, status TEXT NOT NULL DEFAULT 'active', last_error TEXT,
+                 last_refresh_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             );
              CREATE TABLE IF NOT EXISTS opensnow_definitions (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
                 kind TEXT NOT NULL CHECK (kind IN ('metric','term')),
@@ -73,15 +83,16 @@ impl LocalDb {
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );",
         ).execute(&metadata).await?;
-        Ok(Self { engine: Mutex::new(LocalEngine { service: engine, refs: Default::default() }), storage, metadata, root })
+        let shares = Registry::local(metadata.clone(), engine.context(LOCAL_TENANT)?).await?;
+        Ok(Self { engine: Mutex::new(LocalEngine { shares, service: engine, refs: Default::default() }), storage, metadata, root })
     }
 
     /// Runs one statement through the hosted guard, so table names are
     /// qualified and statement rules match the authenticated path.
     pub async fn execute(&self, sql: &str) -> Result<QueryResult, BoxError> {
         let (expanded, definitions) = resolve_metrics(sql, self.list_definitions()).await?;
-        let (rewritten, _) = guard_sql(LOCAL_NAMESPACE, &expanded)?;
         let mut state = self.engine.lock().await;
+        let (rewritten, _, shared) = guard_sql_with_attaches(LOCAL_NAMESPACE, &expanded, &state.shares.names().await?)?;
         let engine = &state.service;
         let mut receipt = None;
         let result = if uses_storage_writer(&rewritten)? {
@@ -95,8 +106,14 @@ impl LocalDb {
         } else {
             engine.execute_with_record(LOCAL_TENANT, &rewritten, &mut receipt).await
         };
+        if !shared.is_empty() && receipt.is_none() && matches!(result, Err(opensnow_engine::EngineError::CostCapExceeded)) {
+            receipt = Some(engine.record_cap_refusal(LOCAL_TENANT, &rewritten)?);
+        }
         if let Some(record) = receipt.filter(|_| !definitions.is_empty()) {
             state.refs.insert(record.seq, definitions.iter().map(Definition::reference).collect());
+        }
+        if !shared.is_empty() && matches!(result, Err(ref e) if !matches!(e, opensnow_engine::EngineError::CostCapExceeded)) {
+            state.shares.check_access(&shared).await?;
         }
         Ok(QueryResult::new(result?, definitions))
     }
@@ -105,22 +122,37 @@ impl LocalDb {
         Ok(opensnow_control::service::classify_sql(sql)?)
     }
 
+    pub async fn catalogs(&self, action: Action) -> Result<serde_json::Value, BoxError> {
+        let mut state = self.engine.lock().await;
+        let LocalEngine { shares, service, .. } = &mut *state;
+        Ok(shares.apply(service.context(LOCAL_TENANT)?, LOCAL_NAMESPACE, "", action).await?)
+    }
+
     pub async fn list_tables(&self) -> Result<Vec<String>, BoxError> {
         let namespace = NamespaceIdent::new(LOCAL_NAMESPACE.into());
         let idents = self.storage.catalog.list_tables(&namespace).await.map_err(|e| -> BoxError { Box::new(e) })?;
         let mut names: Vec<String> = idents.iter().map(|t| t.name().to_string()).collect();
+        names.extend(self.engine.lock().await.shares.tables());
         names.sort();
         Ok(names)
     }
 
     pub async fn describe_table(&self, table: &str) -> Result<Vec<(String, String)>, BoxError> {
-        if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err("bad table name".into());
-        }
-        let ident = iceberg::TableIdent::new(NamespaceIdent::new(LOCAL_NAMESPACE.into()), table.into());
-        let loaded = self.storage.catalog.load_table(&ident).await.map_err(|e| -> BoxError { Box::new(e) })?;
+        Ok(self.table_detail(table).await?.0)
+    }
+
+    pub async fn table_detail(&self, table: &str) -> Result<(Vec<(String, String)>, Option<i64>), BoxError> {
+        let loaded = if table.contains('.') {
+            self.engine.lock().await.shares.describe(table).await?
+        } else {
+            if !opensnow_control::attaches::valid_table(table) {
+                return Err("bad table name".into());
+            }
+            let ident = iceberg::TableIdent::new(NamespaceIdent::new(LOCAL_NAMESPACE.into()), table.into());
+            self.storage.catalog.load_table(&ident).await.map_err(|e| -> BoxError { Box::new(e) })?
+        };
         let schema = loaded.metadata().current_schema();
-        Ok(schema.as_struct().fields().iter().map(|f| (f.name.clone(), type_name(&f.field_type))).collect())
+        Ok((schema.as_struct().fields().iter().map(|f| (f.name.clone(), type_name(&f.field_type))).collect(), loaded.metadata().current_snapshot_id()))
     }
 
     pub async fn cost_records(&self) -> Result<Vec<CostRecord>, BoxError> {

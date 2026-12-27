@@ -127,3 +127,10 @@ Simple and prepared queries can read `metrics.<name>`. The server
 resolves the current version when the statement runs. The normal
 PostgreSQL result shape stays unchanged. Read `metric_refs` on the
 [query cost record](METERING.md) to check the version and status.
+
+## Shared tables
+
+Use a full name such as `SELECT * FROM acme_share.db.events` in simple
+or prepared queries. The same SQL guard, token scopes and cost checks apply.
+Catalog probes, including `pg_catalog`, list native tables only. Use
+**Navigate** or the MCP `list_tables` tool to find the names of shared tables.

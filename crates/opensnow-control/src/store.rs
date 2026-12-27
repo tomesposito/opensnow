@@ -58,6 +58,18 @@ CREATE TABLE IF NOT EXISTS query_cost_records (
 );
 CREATE INDEX IF NOT EXISTS query_cost_tenant_idx ON query_cost_records (tenant_id, seq);
 ALTER TABLE query_cost_records ADD COLUMN IF NOT EXISTS metric_refs JSONB;
+CREATE TABLE IF NOT EXISTS catalog_attaches (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    name TEXT NOT NULL, catalog_url TEXT NOT NULL, warehouse TEXT NOT NULL,
+    auth_mode TEXT NOT NULL, secret TEXT NOT NULL, scope TEXT NOT NULL,
+    expires_at TEXT, status TEXT NOT NULL DEFAULT 'active', last_error TEXT,
+    last_refresh_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_by TEXT NOT NULL REFERENCES users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (tenant_id, name)
+);
 CREATE TABLE IF NOT EXISTS definitions (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL REFERENCES tenants(id),

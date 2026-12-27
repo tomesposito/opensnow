@@ -9,7 +9,7 @@ use the same SqlCatalog code path, LocalFsStorageFactory, and catalog schema
 V1, which supports table registration.
 
 SQLite is for local tests. Postgres is the v1 control plane basis described
-in SOLUTION_DESIGN.md Section 3.2 and D-03/D-05. REST and Polaris come later.
+in SOLUTION_DESIGN.md Section 3.2 and D-03/D-05. Read-only shares use a separate REST client.
 The URI schemes postgres and postgresql select DollarNumeric binds because
 SQLx Any needs the catalog to rewrite placeholders to $1, $2, and so on.
 Other schemes use QMark, the SQLite convention. SQLx enables both drivers
@@ -264,3 +264,26 @@ compact from 50 files to one with a 64 KiB test target, exact 500-row
 results and history, one new snapshot, immediate no-op, exact large-file
 reuse, disabled expiry, disabled physical cleanup, and three bins plus
 one untouched singleton committed in one snapshot. These fixtures do not establish production throughput or a hard file size bound.
+
+## Shared catalogs
+
+This offline build supports a trusted Iceberg REST server on loopback
+and files on the same host. Only connect servers trusted to choose local
+file paths. HTTPS and cloud storage are unavailable in this build.
+The client requests vended credentials. The [spike](CATALOG-ATTACH-SPIKE.md)
+checks the load-table configuration and snapshot freshness.
+
+Each tenant has its own catalog providers. The name must be a plain SQL
+identifier of up to 63 characters. It cannot be `ice`, `metrics` or the
+tenant namespace. Use `catalog.namespace.table` for reads. Native names
+keep their existing meaning. Nested names returned by the server appear
+in discovery only. The SQL guard refuses shared targets before checking
+write scope. The provider exposes only reads and loads the current
+snapshot for each statement. Refresh the list to see new tables.
+
+Postgres stores each connection in `catalog_attaches`. Local mode uses
+`opensnow_catalog_attaches` in SQLite. Protect the database and backups.
+The secret column is readable by the service and has no separate encryption.
+No list or detail response includes it. A rejected token sets the status
+to `access failed`. Detach and attach again to replace it. Detaching
+deletes the row and releases the provider. Past cost records remain.

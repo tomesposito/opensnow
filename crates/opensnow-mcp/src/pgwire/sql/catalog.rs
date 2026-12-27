@@ -320,7 +320,7 @@ impl Query {
     }
 
     pub async fn execute(self, plane: &ControlPlane, principal: &Principal) -> Result<Reply> {
-        let tables = plane.list_tables_for_principal(principal).await?;
+        let tables = plane.native_tables_for_principal(principal).await?;
         let mut rows = Vec::new();
         for (index, table) in tables.into_iter().enumerate() {
             let namespace = &principal.namespace;

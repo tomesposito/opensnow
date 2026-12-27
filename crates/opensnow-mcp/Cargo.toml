@@ -26,6 +26,8 @@ rustls-pemfile.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+iceberg-catalog-rest.workspace = true
+datafusion.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
 sqlx.workspace = true

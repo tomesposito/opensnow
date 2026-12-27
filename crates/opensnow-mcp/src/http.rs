@@ -194,10 +194,28 @@ async fn route(server: Option<&HttpServer>, method: &str, path: &str, headers: &
                 })),
             }
         }
+        ("GET", "/api/attaches") | ("POST", "/api/attaches" | "/api/attaches/refresh" | "/api/attaches/delete") => {
+            use opensnow_control::attaches::Action;
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            let action = match (method, path) {
+                ("GET", _) => Action::List,
+                (_, "/api/attaches") => match Action::create(&json_body) {
+                    Ok(a) => a, Err(e) => return error_response(&e),
+                },
+                _ => {
+                    let Some(name) = json_body["name"].as_str() else { return json_response(400, json!({"error":"name is required"})); };
+                    if path.ends_with("/delete") { Action::Detach(name.into()) } else { Action::Refresh(name.into()) }
+                }
+            };
+            match server.plane.catalogs(token, action).await {
+                Ok(data) => json_response(200, data),
+                Err(e) => error_response(&e),
+            }
+        }
         ("GET", "/api/tables") => {
             let Some(token) = bearer(headers) else { return auth_failed(); };
             match server.plane.list_tables(token).await {
-                Ok(tables) => json_response(200, json!({"tables": tables})),
+                Ok(tables) => json_response(200, crate::mcp::table_list(tables)),
                 Err(e) => error_response(&e),
             }
         }
@@ -206,9 +224,9 @@ async fn route(server: Option<&HttpServer>, method: &str, path: &str, headers: &
         ("POST", "/api/describe") => {
             let Some(token) = bearer(headers) else { return auth_failed(); };
             let Some(table) = json_body["table"].as_str() else { return json_response(400, json!({"error": "table is required"})); };
-            match server.plane.describe_table(token, table).await {
-                Ok(columns) => json_response(200, json!({"columns": columns.iter()
-                    .map(|c| json!({"name": c.name, "data_type": c.data_type})).collect::<Vec<_>>() })),
+            match server.plane.table_detail(token, table).await {
+                Ok((columns, snapshot)) => json_response(200, crate::mcp::table_detail(table,
+                    columns.into_iter().map(|c| (c.name, c.data_type)).collect(), snapshot, "data_type")),
                 Err(e) => error_response(&e),
             }
         }
@@ -231,7 +249,9 @@ async fn route(server: Option<&HttpServer>, method: &str, path: &str, headers: &
                     .filter(|c| c.name.to_lowercase().contains(&needle))
                     .map(|c| c.name.clone()).collect();
                 if table.to_lowercase().contains(&needle) || !matched_columns.is_empty() {
-                    matches.push(json!({"table": table, "columns": matched_columns}));
+                    let mut hit = json!({"table": table, "columns": matched_columns});
+                    if table.contains('.') { hit["external"] = json!(true); }
+                    matches.push(hit);
                 }
             }
             json_response(200, json!({"matches": matches}))
