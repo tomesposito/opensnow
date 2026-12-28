@@ -282,3 +282,69 @@ async fn per_row_inputs() {
         }
     }
 }
+
+#[tokio::test]
+async fn date_and_timestamp_formats() {
+    probe(
+        "TO_CHAR(DATE '2024-04-05', 'YYYY-MM-DD'),
+           TO_CHAR(TIMESTAMP '2024-04-05 15:06:07', 'DD/MM/YY HH24:MI:SS'),
+           TO_CHAR(DATE '2024-04-05', '%Y/%m/%d'),
+           TO_CHAR(NULL, 'YYYY'), TO_CHAR(DATE '2024-04-05', NULL)",
+        &[
+            Some("2024-04-05"),
+            Some("05/04/24 15:06:07"),
+            Some("2024/04/05"),
+            None,
+            None,
+        ],
+    )
+    .await;
+    let batch = query(
+        "SELECT TO_CHAR(DATE '2024-04-05', f) FROM (VALUES ('YYYY'), ('mon'), (NULL)) AS t(f)",
+    )
+    .await;
+    let values = datafusion::common::cast::as_string_array(batch.column(0)).unwrap();
+    assert_eq!(
+        values.iter().collect::<Vec<_>>(),
+        vec![Some("2024"), Some("Apr"), None]
+    );
+}
+
+#[tokio::test]
+async fn numeric_formats() {
+    probe(
+        "TO_CHAR(1234.5, 'FM9,999.00'), TO_CHAR(-12.391, '$99.0'),
+           TO_CHAR(3987, '$99.0'), TO_CHAR(7, '000'), TO_CHAR(0.01, 'FM0.0'),
+           TO_CHAR(9.99::DECIMAL(4,2), 'FM99.0'), TO_CHAR(9007199254740993, 'FM9999999999999999'),
+           TO_CHAR(CAST(NULL AS INT), '99')",
+        &[
+            Some("1,234.50"),
+            Some("-$12.4"),
+            Some(" $##.#"),
+            Some(" 007"),
+            Some("0.0"),
+            Some("10.0"),
+            Some("9007199254740993"),
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unsupported_models_error() {
+    for sql in [
+        "SELECT TO_CHAR(DATE '2024-04-05', 'YYYY-Q')",
+        "SELECT TO_CHAR(7, 'XXXX')",
+    ] {
+        let err = session()
+            .unwrap()
+            .sql(sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsupported TO_CHAR"), "{err}");
+    }
+}

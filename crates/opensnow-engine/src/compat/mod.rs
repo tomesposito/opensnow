@@ -2,6 +2,7 @@
 //! and DataFusion's own contexts (including the storage writer) unchanged.
 mod arrays;
 mod strings;
+mod to_char;
 
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ pub(super) fn register(ctx: &mut SessionContext) -> Result<()> {
     arrays::register(ctx);
     ctx.register_udf(strings::concat());
     ctx.register_udf(div0());
+    ctx.register_udf(to_char::udf());
     ctx.register_udf(Random(Signature::nullary(Volatility::Volatile)).into());
     datafusion::logical_expr::registry::FunctionRegistry::register_function_rewrite(
         ctx,
