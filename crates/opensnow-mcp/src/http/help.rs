@@ -12,7 +12,15 @@ struct Guide {
 }
 
 const GROUPS: &[(&str, &[Guide])] = &[
-    ("Getting started", &[]),
+    (
+        "Getting started",
+        &[Guide {
+            slug: "get-started",
+            title: "Sign in and run your first query",
+            summary: "Get your sign-in details, sign in, and see a first result with its cost.",
+            source: include_str!("../../../../docs/help/get-started.md"),
+        }],
+    ),
     (
         "Run a query",
         &[Guide {
@@ -57,6 +65,9 @@ macro_rules! images {
 }
 
 const IMAGES: &[(&str, &[u8])] = images!(
+    "start/01-sign-in.png",
+    "start/02-empty.png",
+    "start/03-first-query.png",
     "definitions/01-empty.png",
     "definitions/02-list.png",
     "definitions/03-new.png",
@@ -263,12 +274,16 @@ mod tests {
         assert!(guide.contains("<ol>"));
         assert!(guide.contains("Last updated December 26, 2026"));
         assert!(guide.contains("src=\"images/definitions/02-list.png\""));
+        let start = html("/help/get-started").await;
+        assert!(start.contains("<h1>Sign in and run your first query</h1>"));
+        assert!(start.contains("Last updated December 28, 2026"));
+        assert_eq!(start.matches("src=\"images/start/").count(), 3);
         let shared = html("/help/connect-shared-data").await;
         assert_eq!(shared.matches("src=\"images/shared/").count(), 3);
         let ai = html("/help/turn-on-ai-functions").await;
         assert_eq!(ai.matches("src=\"images/ai/").count(), 3);
         assert!(ai.contains("ORDER BY id LIMIT 5"));
-        let pages = guide + &shared + &ai;
+        let pages = guide + &shared + &ai + &start;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
