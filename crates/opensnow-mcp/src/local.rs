@@ -9,6 +9,7 @@ use iceberg::NamespaceIdent;
 use iceberg_datafusion::IcebergCatalogProvider;
 use opensnow_control::{service::guard_sql_with_attaches, attaches::{Registry, Action}, uses_storage_writer, Access, CostRecord, Definition, MetricRef, QueryResult};
 use opensnow_control::definitions::resolve_metrics;
+use opensnow_control::ai::{self, AiRuntime, AiStore};
 use opensnow_engine::{EngineService, ResourceGroup, TenantCostSummary};
 use opensnow_storage::{CatalogConfig, StorageCatalog};
 use tokio::sync::Mutex;
@@ -21,6 +22,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 struct LocalEngine {
     service: EngineService,
     shares: Registry,
+    ai: Arc<AiRuntime>,
+    ai_usage: std::collections::HashMap<u64, opensnow_control::ai::AiUsage>,
     refs: std::collections::HashMap<u64, Vec<MetricRef>>,
 }
 
@@ -61,6 +64,17 @@ impl LocalDb {
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, sql_text TEXT NOT NULL, chart_spec TEXT, latest_tile_result TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );
+             CREATE TABLE IF NOT EXISTS opensnow_ai_providers (
+                id TEXT PRIMARY KEY CHECK (id = 'local'),
+                name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL,
+                credential TEXT NOT NULL, monthly_token_cap INTEGER CHECK (monthly_token_cap > 0),
+                enabled BOOLEAN NOT NULL DEFAULT false,
+                last_error TEXT, last_error_at TEXT,
+                usage_month TEXT, month_tokens INTEGER NOT NULL DEFAULT 0,
+                month_calls INTEGER NOT NULL DEFAULT 0, month_statements INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             );
              CREATE TABLE IF NOT EXISTS opensnow_catalog_attaches (
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL UNIQUE, catalog_url TEXT NOT NULL, warehouse TEXT NOT NULL,
@@ -83,8 +97,11 @@ impl LocalDb {
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );",
         ).execute(&metadata).await?;
+        let ai = Arc::new(AiRuntime::default());
+        AiStore::Local(metadata.clone()).restore(&ai).await?;
+        ai.register(engine.context(LOCAL_TENANT)?);
         let shares = Registry::local(metadata.clone(), engine.context(LOCAL_TENANT)?).await?;
-        Ok(Self { engine: Mutex::new(LocalEngine { shares, service: engine, refs: Default::default() }), storage, metadata, root })
+        Ok(Self { engine: Mutex::new(LocalEngine { shares, ai, service: engine, ai_usage: Default::default(), refs: Default::default() }), storage, metadata, root })
     }
 
     /// Runs one statement through the hosted guard, so table names are
@@ -92,6 +109,9 @@ impl LocalDb {
     pub async fn execute(&self, sql: &str) -> Result<QueryResult, BoxError> {
         let (expanded, definitions) = resolve_metrics(sql, self.list_definitions()).await?;
         let mut state = self.engine.lock().await;
+        let ai = if ai::check_sql(&expanded)? {
+            Some(AiStore::Local(self.metadata.clone()).admit(&state.ai).await?)
+        } else { None };
         let (rewritten, _, shared) = guard_sql_with_attaches(LOCAL_NAMESPACE, &expanded, &state.shares.names().await?)?;
         let engine = &state.service;
         let mut receipt = None;
@@ -109,17 +129,29 @@ impl LocalDb {
         if !shared.is_empty() && receipt.is_none() && matches!(result, Err(opensnow_engine::EngineError::CostCapExceeded)) {
             receipt = Some(engine.record_cap_refusal(LOCAL_TENANT, &rewritten)?);
         }
+        let usage = ai.and_then(ai::Statement::finish);
+        let status = if let (Some(record), Some(ai)) = (&receipt, &usage) {
+            state.ai_usage.insert(record.seq, ai.usage.clone());
+            AiStore::Local(self.metadata.clone()).record_outcome(ai, record.started_at_unix_ms).await
+        } else { Ok(()) };
         if let Some(record) = receipt.filter(|_| !definitions.is_empty()) {
             state.refs.insert(record.seq, definitions.iter().map(Definition::reference).collect());
         }
         if !shared.is_empty() && matches!(result, Err(ref e) if !matches!(e, opensnow_engine::EngineError::CostCapExceeded)) {
             state.shares.check_access(&shared).await?;
         }
-        Ok(QueryResult::new(result?, definitions))
+        let result = result?;
+        status?;
+        Ok(QueryResult::new(result, definitions, usage.map(|r| r.usage)))
     }
 
     pub fn classify(&self, sql: &str) -> Result<Access, BoxError> {
         Ok(opensnow_control::service::classify_sql(sql)?)
+    }
+
+    pub async fn ai_provider(&self, action: ai::Action<'_>) -> Result<serde_json::Value, BoxError> {
+        let state = self.engine.lock().await;
+        Ok(AiStore::Local(self.metadata.clone()).manage(action, "", &state.ai).await?)
     }
 
     pub async fn catalogs(&self, action: Action) -> Result<serde_json::Value, BoxError> {
@@ -158,6 +190,7 @@ impl LocalDb {
     pub async fn cost_records(&self) -> Result<Vec<CostRecord>, BoxError> {
         let engine = self.engine.lock().await;
         Ok(engine.service.cost_records(LOCAL_TENANT)?.into_iter().map(|record| CostRecord {
+            ai_usage: engine.ai_usage.get(&record.seq).cloned(),
             metric_refs: engine.refs.get(&record.seq).cloned().unwrap_or_default(), record,
         }).collect())
     }

@@ -1,6 +1,8 @@
 //! opensnow control plane: tenants, users, tokens, and authenticated
 //! execution. See docs/CONTROL-PLANE.md and the issue #9 brief.
 
+pub mod ai;
+mod ai_store;
 pub mod attaches;
 mod attach_store;
 pub mod analytics;

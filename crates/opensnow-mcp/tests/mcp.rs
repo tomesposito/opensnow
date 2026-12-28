@@ -49,7 +49,8 @@ async fn local_mcp_end_to_end() -> TestResult {
     let list = rpc(&server, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), None).await;
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter()
         .map(|t| t["name"].as_str().unwrap()).collect();
-    for expected in ["provision_database", "attach_catalog", "list_attached_catalogs",
+    for expected in ["list_ai_functions", "get_ai_provider", "set_ai_provider", "delete_ai_provider",
+        "provision_database", "attach_catalog", "list_attached_catalogs",
         "detach_catalog", "list_tables", "describe_table", "search_schema",
         "sample_rows", "query", "execute_write", "cost_records", "cost_summary", "docs_search"] {
         assert!(names.contains(&expected), "missing tool {expected}");
@@ -428,7 +429,7 @@ async fn definition_mcp_parity_and_single_receipt() -> TestResult {
     let mut results = vec![];
     for (server, auth) in [(&hosted, Some(admin.token.as_str())), (&local, None)] {
         let tools = rpc(server, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), auth).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 25);
         for sql in [CREATE, INSERT] {
             let out = call(server, "execute_write", json!({"sql": sql}), auth).await;
             assert_eq!(out["definitions_used"], json!([]), "{out}");
@@ -722,3 +723,8 @@ async fn shared_catalog_funnel() -> TestResult {
     task.abort();
     fx.teardown().await
 }
+
+#[path="support/ai_provider.rs"]
+mod ai_provider;
+#[path="support/ai_cases.rs"]
+mod ai_cases;

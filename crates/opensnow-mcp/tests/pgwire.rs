@@ -830,3 +830,67 @@ async fn shared_simple_and_extended() -> TestResult {
     assert!(costs.iter().all(|r|r.sql.as_ref().unwrap().contains("shared.db.events")));
     fixture.finish().await
 }
+
+#[path = "support/ai_provider.rs"]
+mod ai_provider;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_pgwire_checks_parse_then_executes_once() -> TestResult {
+    use opensnow_control::ai::Action;
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture.listener(None).await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    let provider = ai_provider::Provider::start().await;
+    let sql = "SELECT ai_complete('hello')";
+    let absent = client.query(sql).await?;
+    assert!(absent
+        .iter()
+        .any(|f| String::from_utf8_lossy(&f.body).contains("not set up")));
+    fixture
+        .plane
+        .ai_provider(&tenant.token, Action::Save(&provider.form()))
+        .await?;
+    let off = client.query(sql).await?;
+    assert!(off
+        .iter()
+        .any(|f| String::from_utf8_lossy(&f.body).contains("turned off")));
+    client
+        .write_extended("SELECT MAX(ai_complete('hello'))", &[], false, true)
+        .await?;
+    let denied = client.until(b'Z').await?;
+    assert_eq!(kinds(&denied), b"EZ");
+    assert!(denied
+        .iter()
+        .any(|f| String::from_utf8_lossy(&f.body).contains("aggregate")));
+    assert_eq!(fixture.costs(&tenant).await, 0);
+    let mut parse = vec![0];
+    push_string(&mut parse, sql);
+    parse.extend(0u16.to_be_bytes());
+    client.send(b'P', &parse).await?;
+    client.send(b'H', &[]).await?;
+    client.until(b'1').await?;
+    assert_eq!(provider.count(), 0);
+    fixture
+        .plane
+        .ai_provider(
+            &tenant.token,
+            Action::Save(&serde_json::json!({"enabled":true})),
+        )
+        .await?;
+    client.send(b'B', &[0; 8]).await?;
+    client.send(b'D', b"P\0").await?;
+    client.send(b'E', &[0; 5]).await?;
+    client.send(b'S', &[]).await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["OK"]);
+    assert_eq!(texts(&client.query(sql).await?), ["OK"]);
+    assert_eq!(provider.count(), 2);
+    let records = fixture.plane.cost_records(&tenant.token).await?;
+    assert_eq!(records.len(), 2);
+    assert!(records
+        .iter()
+        .all(|r| r.ai_usage.as_ref().unwrap().calls == 1));
+    fixture.finish().await
+}

@@ -46,6 +46,14 @@ fn tool_defs() -> Value {
     let table = json!({"type": "object", "properties": {"table": {"type": "string"}}, "required": ["table"]});
     json!([
         {"name": "provision_database", "description": "Create a database and return its scoped token. Hosted: provisions a tenant in under 5 seconds. Local: returns the open local database.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "admin_login": {"type": "string"}, "admin_password": {"type": "string"}, "cost_cap_units": {"type": "integer"}}}},
+        {"name":"list_ai_functions","description":"Show five SQL AI functions, limits, provider, model and whether AI is enabled.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"get_ai_provider","description":"Read the AI connection and this month's reported usage. No credential is returned.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"set_ai_provider","description":"Connect or edit one OpenAI-compatible provider. Hosted requires admin and write scope. New connections start off. Blank credential keeps the saved key. test_only makes one small billable call and saves nothing.","inputSchema":{"type":"object","properties":{
+            "name":{"type":"string"},"base_url":{"type":"string"},"model":{"type":"string"},
+            "credential":{"type":"string","writeOnly":true},"monthly_token_cap":{"type":["integer","null"],"minimum":1},
+            "enabled":{"type":"boolean"},"test_only":{"type":"boolean"}
+        }}},
+        {"name":"delete_ai_provider","description":"Delete the connection and stored credential. Hosted requires admin and write scope.","inputSchema":{"type":"object","properties":{}}},
         {"name":"attach_catalog","description":"Connect a read-only share. Requires write scope.","inputSchema":{"type":"object","required":["name","url","warehouse","secret"],"properties":{"name":{"type":"string"},"url":{"type":"string"},"warehouse":{"type":"string"},"secret":{"type":"string","writeOnly":true},"auth_mode":{"enum":["credential","token"],"default":"credential"},"scope":{"type":"string","default":"session:role:external"},"expires_at":{"type":"string"}}}},
         {"name":"list_attached_catalogs","description":"List shared catalogs, expiry and access status.","inputSchema":{"type":"object","properties":{}}},
         {"name":"detach_catalog","description":"Remove a share and its stored token. Requires write scope.","inputSchema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}},
@@ -146,6 +154,20 @@ impl McpServer {
                             "note": "the token is shown once and never stored in plaintext",
                         }))
                     }
+                }
+            }
+            "list_ai_functions" | "get_ai_provider" | "set_ai_provider" | "delete_ai_provider" => {
+                use opensnow_control::ai::Action;
+                let action = match name {
+                    "list_ai_functions" => Action::ListFunctions,
+                    "get_ai_provider" => Action::Get,
+                    "delete_ai_provider" => Action::Delete,
+                    _ if args["test_only"] == true => Action::Test(args),
+                    _ => Action::Save(args),
+                };
+                match &self.mode {
+                    Mode::Local(db) => db.ai_provider(action).await,
+                    Mode::Hosted(plane) => Ok(plane.ai_provider(self.require_token(auth)?.unwrap(), action).await?),
                 }
             }
             "attach_catalog" | "list_attached_catalogs" | "detach_catalog" => {

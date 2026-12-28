@@ -4,6 +4,7 @@
 use std::{collections::{HashMap, VecDeque}, ops::ControlFlow, sync::Arc, time::Duration};
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_datafusion::IcebergCatalogProvider;
+use crate::ai::{self, AiRuntime, AiStore};
 use crate::{CostRecord, QueryResult, Definition, definitions::resolve_metrics};
 use opensnow_engine::{EngineService, ResourceGroup, TenantCostSummary};
 use opensnow_storage::StorageCatalog;
@@ -220,6 +221,7 @@ fn qualify_name(namespace: &str, name: &str) -> Result<String> {
 struct HostedEngine {
     service: EngineService,
     shares: HashMap<String, Registry>,
+    ai: HashMap<String, Arc<AiRuntime>>,
     // Keep provenance with the exact receipt until the idempotent insert
     // succeeds, including across transient database failures.
     pending: HashMap<String, VecDeque<CostRecord>>,
@@ -248,6 +250,8 @@ impl ControlPlane {
         self.sync_cost_records(&tenant.id, state).await?;
         let engine = &mut state.service;
         if engine.is_registered(&tenant.id) { return Ok(()); }
+        let runtime = state.ai.entry(tenant.id.clone()).or_default();
+        self.ai_store(&tenant.id).restore(runtime).await?;
         let last_seq = self.store.max_cost_seq(&tenant.id).await?;
         engine.register_tenant_with_cost_sequence(tenant.id.clone(), ResourceGroup {
             cost_cap_units: tenant.cost_cap_units, ..ResourceGroup::default()
@@ -257,11 +261,28 @@ impl ControlPlane {
         engine.context(&tenant.id)
             .map_err(ControlError::from)?
             .register_catalog("ice", Arc::new(provider));
+        runtime.register(engine.context(&tenant.id)?);
         let registry = Registry::restore(self.attach_store(&tenant.id), engine.context(&tenant.id)?).await;
         match registry {
             Ok(registry) => { state.shares.insert(tenant.id.clone(), registry); Ok(()) },
             Err(e) => { let _ = engine.unregister_tenant(&tenant.id); Err(e) }
         }
+    }
+
+    fn ai_store(&self, id: &str) -> AiStore {
+        AiStore::Hosted(self.store.pool().clone(), id.into())
+    }
+
+    pub async fn ai_provider(&self, token: &str, action: ai::Action<'_>) -> Result<serde_json::Value> {
+        let p = self.authenticate_token(token).await?;
+        let tenant = self.active_tenant(&p).await?;
+        if action.requires_admin() && (p.role != Role::Admin || !p.has_scope(TokenScope::Write)) {
+            return Err(ControlError::AccessDenied("AI provider management requires an admin with write scope".into()));
+        }
+        let mut state = self.engine.lock().await;
+        self.sync_cost_records(&tenant.id, &mut state).await?;
+        let runtime = state.ai.entry(tenant.id.clone()).or_default();
+        self.ai_store(&tenant.id).manage(action, &p.user_id, runtime).await
     }
 
     fn attach_store(&self, id: &str) -> AttachStore {
@@ -293,6 +314,7 @@ impl ControlPlane {
         let engine = &mut state.service;
         if engine.is_registered(tenant_id) { let _ = engine.unregister_tenant(tenant_id); }
         state.shares.remove(tenant_id);
+        state.ai.remove(tenant_id);
     }
 
     /// One call provisions a tenant, its first admin user, and a first
@@ -536,6 +558,13 @@ impl ControlPlane {
         // Serialize the guard and execution with detach. On a cold start, reject
         // invalid names and writes before registering any remote providers.
         let mut state = self.engine.lock().await;
+        let ai = if ai::check_sql(&expanded)? {
+            // Pending receipts count toward the monthly cap even after a
+            // failed sync. Keep admission, execution and drain serialized.
+            self.sync_cost_records(&tenant.id, &mut state).await?;
+            let runtime = state.ai.entry(tenant.id.clone()).or_default();
+            Some(self.ai_store(&tenant.id).admit(runtime).await?)
+        } else { None };
         let names = self.attach_names(principal).await?;
         let (rewritten, access, shared) = guard_sql_with_attaches(&principal.namespace, &expanded, &names)?;
         let allowed = match access {
@@ -565,9 +594,11 @@ impl ControlPlane {
         if !shared.is_empty() && charge.is_none() && matches!(result, Err(opensnow_engine::EngineError::CostCapExceeded)) {
             charge = Some(engine.record_cap_refusal(&principal.tenant_id, &rewritten)?);
         }
+        let usage = ai.and_then(ai::Statement::finish);
         if let Some(record) = charge {
             let cost = CostRecord {
                 record,
+                ai_usage: usage.as_ref().map(|r| r.usage.clone()),
                 metric_refs: definitions.iter().map(Definition::reference).collect(),
             };
             state.pending.entry(principal.tenant_id.clone()).or_default().push_back(cost.clone());
@@ -575,12 +606,17 @@ impl ControlPlane {
         }
         // Flush on both paths. The original engine error wins on failure.
         let synced = self.sync_cost_records(&principal.tenant_id, &mut state).await;
+        let status = match (&usage, receipt.as_ref()) {
+            (Some(ai), Some(cost)) => self.ai_store(&tenant.id).record_outcome(ai, cost.started_at_unix_ms).await,
+            _ => Ok(()),
+        };
         if !shared.is_empty() && matches!(result, Err(ref e) if !matches!(e, opensnow_engine::EngineError::CostCapExceeded)) {
             state.shares.get(&tenant.id).ok_or(ControlError::NotFound)?.check_access(&shared).await?;
         }
         let result = result?;
         synced?;
-        Ok(QueryResult::new(result, definitions))
+        status?;
+        Ok(QueryResult::new(result, definitions, usage.map(|r| r.usage)))
     }
 
     async fn sync_cost_records(&self, tenant_id: &str, state: &mut HostedEngine) -> Result<()> {

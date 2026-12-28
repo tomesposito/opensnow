@@ -318,3 +318,10 @@ both Iceberg crates in `resolve.nodes`. Check the license field of each
 package. For lockfile additions outside that graph, read the package's
 Cargo.toml in the local registry cache. Use `cargo tree --locked --offline
 -i rustls` and `cargo tree --locked --offline -i iceberg` to check the pins.
+
+## AI functions license check (D-04)
+
+On December 28, 2026 the locked Linux Cargo metadata check above confirmed
+that opensnow-control already depends directly on reqwest 0.12.28 and
+futures 0.3.34. Both report MIT OR Apache-2.0. The client explicitly
+selects JSON and rustls with default features disabled. No lockfile change.
