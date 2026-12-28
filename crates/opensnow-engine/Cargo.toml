@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 datafusion.workspace = true
+rand.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "test-util"] }
