@@ -1,5 +1,4 @@
 //! Tenant SQL service and analytical compatibility checks. See docs/ENGINE-SERVICE.md.
-mod compat;
 mod service;
 pub use service::*;
 mod metering;
@@ -26,10 +25,9 @@ fn session_with_limits(memory_bytes: usize, target_partitions: usize) -> Result<
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory_bytes)))
         .build_arc()?;
-    let mut ctx = SessionContext::new_with_config_rt(
+    let ctx = SessionContext::new_with_config_rt(
         SessionConfig::new().with_target_partitions(target_partitions), runtime);
     ctx.register_udf(net_price_udf());
-    compat::register(&mut ctx)?;
     Ok(ctx)
 }
 

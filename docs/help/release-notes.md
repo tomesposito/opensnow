@@ -1,13 +1,5 @@
 # Release notes
 
-## December 28, 2026
-
-### Fixed
-
-- [Check division and array positions in a Snowflake query](check-snowflake-queries.md). `DIV0` gives zero for a zero divisor. Array searches and slices start at zero, and `ARRAY_REMOVE` removes every match. Square brackets still start at one.
-- [Check text and dates](check-snowflake-queries.md). Replacements cover every match, missing text carries through `CONCAT`, and negative positions count from the end in `SUBSTRING`. Negative lengths in `LEFT` and `RIGHT` give empty strings. Truncating a date keeps it a date, and `TO_CHAR` recognizes common date and number formats.
-- [Check random values](check-snowflake-queries.md). `RANDOM()` gives a signed 64-bit integer. Use `RAND()` for a fraction.
-
 ## December 26, 2026
 
 ### New

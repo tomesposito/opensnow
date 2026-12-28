@@ -3553,7 +3553,6 @@ version = "0.1.0"
 dependencies = [
  "datafusion",
  "futures",
- "rand 0.8.8",
  "tokio",
 ]
 

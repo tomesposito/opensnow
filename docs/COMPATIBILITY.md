@@ -2,7 +2,7 @@
 
 This is the D-02 list. The core dialect is Postgres-compatible. A Snowflake compatibility layer sits on top. This document says which statements run, which run after a rewrite in that layer, and which do not run yet.
 
-The source is spike B3 (spikes/B3-dialect/FINDINGS.md). The spike ran 37 statements against DataFusion 50.3.0 with sqlparser 0.58.0. Each statement ran against fresh in-memory tables. Every statement from the spike appears below with the status the spike measured. The counts describe that original run. The SF14 correction below comes from the December 28, 2026 engine probes.
+The source is spike B3 (spikes/B3-dialect/FINDINGS.md). The spike ran 37 statements against DataFusion 50.3.0 with sqlparser 0.58.0. Each statement ran against fresh in-memory tables. Every statement from the spike appears below with the status the spike measured. Nothing here claims a result the spike did not verify.
 
 Two facts from the spike shape this list:
 
@@ -109,7 +109,7 @@ QUALIFY is the best surprise in the spike. It is a top Snowflake idiom and it co
 
 ## 2. Runs with a compat rewrite
 
-These are the spike’s rewrite targets. Execution alone did not verify the results. SF14 now runs directly in the engine. The other examples show manual rewrites. The rewrite target IDs (W01 and so on) are the spike's own test IDs in spikes/B3-dialect/sql/04-workarounds.sql and 05-workarounds2.sql.
+Each pair below shows the statement as a user or agent writes it, then the form the compat layer turns it into. The spike ran each rewritten form and it executed. The rewrite target IDs (W01 and so on) are the spike's own test IDs in spikes/B3-dialect/sql/04-workarounds.sql and 05-workarounds2.sql.
 
 ### SF04  DATEADD
 
@@ -164,20 +164,15 @@ One caveat: named_struct produces a struct, not JSON. Where a value lands in a v
 
 ### SF14  DIV0
 
-Use the function directly in an opensnow query. The following calls give 0, 3.5 and NULL respectively.
-
 ```sql
+-- as written (fails: no div0 function)
 SELECT DIV0(10, 0) AS safe_div;
-SELECT DIV0(7, 2) AS ratio;
-SELECT DIV0(1, NULL) AS missing;
+
+-- rewrite (W05, verified)
+SELECT 10 / NULLIF(0, 0) AS safe_div;
 ```
 
-The original W05 expression `10 / NULLIF(0, 0)` returns NULL, so it fails
-the [DIV0 zero-divisor rule](https://docs.snowflake.com/en/sql-reference/functions/div0).
-The engine registers a scalar function that uses double precision, returns
-zero for a zero divisor and propagates NULL inputs. Ordinary division and
-`NULLIF` keep their existing behavior. The [session probes](../crates/opensnow-engine/tests/compatibility.rs)
-check both the function and the original W05 expression.
+The spike also notes a small `div0` UDF as an alternative. The rewrite above is the verified path.
 
 ### SF02  FLATTEN, array inputs only
 
@@ -276,7 +271,7 @@ Parses under the Generic dialect, then the planner rejects it. It fails at parse
 
 The work falls in four buckets, in build order:
 
-1. Rewrite rules on the parsed AST: DATEADD, DATEDIFF per unit, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, FLATTEN over arrays, static PIVOT, the LATERAL pre-aggregation pattern, and the CLUSTER BY strip.
+1. Rewrite rules on the parsed AST: DATEADD, DATEDIFF per unit, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, DIV0, FLATTEN over arrays, static PIVOT, the LATERAL pre-aggregation pattern, and the CLUSTER BY strip.
 2. UDFs: `get_path` first, since both colon paths and the JSON side of FLATTEN depend on it, plus a JSON parse step if the storage layer does not hand over a native semi-structured value.
 3. Parser work: colon paths and AT time travel, plus Snowflake named-argument syntax (`input => value`) in general.
 4. Catalog and service layer: CLONE, snapshot resolution for time travel, and RETURNING and ON CONFLICT semantics for writable tables.
