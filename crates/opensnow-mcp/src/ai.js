@@ -213,7 +213,7 @@ function aiSettings(state) {
     </div>
     ${aiWarning(p)}
     <div class="ai-block"><h3>Limits</h3><table>
-      <tr><td>Per statement</td><td>100 calls, 60 seconds of provider time and up to 8 AI function sites</td></tr>
+      <tr><td>Per statement</td><td>100 calls, 60 seconds of provider time and up to 8 uses of AI functions in the SQL text</td></tr>
       <tr><td>Per call</td><td>15 seconds, 24,000 characters per argument and no retries</td></tr>
       <tr><td>Per month</td><td>${p.monthly_token_cap ? aiCount(p.monthly_token_cap) + " tokens" : "No cap set"}</td></tr>
     </table></div>`;

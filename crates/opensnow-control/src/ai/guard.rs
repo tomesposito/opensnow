@@ -3,7 +3,9 @@
 use std::{collections::HashSet, ops::ControlFlow, sync::LazyLock};
 
 use crate::{service::parse_statement, ControlError, Result};
-use sqlparser::ast::{Expr, Query, Select, SelectItem, Statement, Visit, Visitor};
+use sqlparser::ast::{
+    visit_expressions, Expr, GroupByExpr, Query, Select, SelectItem, Statement, Visit, Visitor,
+};
 
 static AGGREGATES: LazyLock<HashSet<String>> = LazyLock::new(|| {
     let mut names = HashSet::new();
@@ -61,12 +63,37 @@ impl Visitor for Guard {
     }
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
-        for item in &select.projection {
-            if let SelectItem::UnnamedExpr(e)
-            | SelectItem::ExprWithAlias { expr: e, .. }
-            | SelectItem::ExprWithAliases { expr: e, .. } = item
-            {
-                self.roots.insert(e);
+        // DataFusion substitutes projection aliases and ordinals in GROUP
+        // BY before the async projection can run. Treat those expressions
+        // as grouping keys too, including the implicit GROUP BY ALL list.
+        let mut aliases = HashSet::new();
+        let mut ordinals = HashSet::new();
+        if let GroupByExpr::Expressions(keys, _) = &select.group_by {
+            for key in keys {
+                if let Ok(pos) = key.to_string().parse::<usize>() {
+                    ordinals.insert(pos);
+                }
+                let _ = visit_expressions(key, |expr| {
+                    if let Expr::Identifier(ident) = expr {
+                        aliases.insert(ident.value.to_ascii_lowercase());
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+            }
+        }
+        for (i, item) in select.projection.iter().enumerate() {
+            if matches!(select.group_by, GroupByExpr::All(_)) || ordinals.contains(&(i + 1)) {
+                continue;
+            }
+            match item {
+                SelectItem::ExprWithAlias { alias, .. }
+                    if aliases.contains(&alias.value.to_ascii_lowercase()) => {}
+                SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } => {
+                    self.roots.insert(e);
+                }
+                _ => {}
             }
         }
         if let Some(e) = &select.selection {
@@ -97,6 +124,9 @@ impl Visitor for Guard {
             {
                 if let Some(reason) = self.position.forbidden {
                     return ControlFlow::Break(reason);
+                }
+                if f.over.is_some() {
+                    return ControlFlow::Break("AI functions cannot be used as window functions");
                 }
                 if !self.position.permitted {
                     return ControlFlow::Break("AI functions are allowed only in SELECT and WHERE. For GROUP BY, HAVING, ORDER BY or join conditions, compute the AI column in a subquery first.");

@@ -465,3 +465,138 @@ async fn definitions_http_worksheet_dashboard_cap_and_session() -> TestResult {
     server.abort();
     fx.teardown().await
 }
+
+#[path = "support/ai_provider.rs"]
+mod ai_provider;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ai_admin_and_worksheet_isolation() -> TestResult {
+    use opensnow_control::{Role, TokenScope};
+    let Some(fx) = setup("ai_http").await? else {
+        return Ok(());
+    };
+    let (addr, server) = fx.serve_http().await;
+    let request = |method, path, token, body| {
+        let wire = req(method, path, Some(token), &body);
+        async move { http_json(addr, &wire).await }
+    };
+    let alpha = fx
+        .plane
+        .provision_tenant("alpha", "tom", "admin-password", None, None)
+        .await?;
+    let beta = fx
+        .plane
+        .provision_tenant("beta", "bob", "admin-password", None, None)
+        .await?;
+    let read = fx
+        .plane
+        .sign_in("alpha", "tom", "admin-password")
+        .await?
+        .token;
+    let member = fx
+        .plane
+        .create_user(&alpha.tenant.id, "member", "member-password", Role::Member)
+        .await?;
+    let write = fx
+        .plane
+        .issue_token(&alpha.tenant.id, &member.id, vec![TokenScope::Write], None)
+        .await?
+        .token;
+    let provider = ai_provider::Provider::start().await;
+    let other = ai_provider::Provider::start().await;
+    let endpoint = "/api/ai-provider";
+    let test = "/api/ai-provider/test";
+    let delete = "/api/ai-provider/delete";
+    let run = "/api/execute";
+    let query = json!({"sql":"SELECT ai_complete('hello')"});
+    for path in [endpoint, test, delete] {
+        for token in [&read, &write] {
+            assert_eq!(request("POST", path, token, provider.form()).await.0, 403);
+        }
+        assert_eq!(
+            request("POST", path, "bad", provider.form()).await,
+            (401, json!({"error":"authentication failed"}))
+        );
+    }
+    assert_eq!(provider.count(), 0);
+    let (_, error) = request("POST", run, &read, query.clone()).await;
+    assert!(error["error"].as_str().unwrap().contains("not set up"));
+    let (code, response) = request("POST", test, &alpha.token, provider.form()).await;
+    assert_eq!(code, 200, "{response}");
+    assert!(response["elapsed_ms"].is_number());
+    assert!(request("GET", endpoint, &read, json!({})).await.1["provider"].is_null());
+    let (_, saved) = request("POST", endpoint, &alpha.token, provider.form()).await;
+    assert_eq!(saved["provider"]["enabled"], false);
+    assert_eq!(request("GET", endpoint, &read, json!({})).await.1, saved);
+    assert!(
+        !saved.to_string().contains("test-key-59") && !saved.to_string().contains("credential")
+    );
+    let (_, error) = request("POST", run, &read, query.clone()).await;
+    assert!(error["error"].as_str().unwrap().contains("turned off"));
+    assert!(error["cost_record"].is_null());
+    assert_eq!(provider.count(), 1);
+    // A saved key must never follow a form's changed endpoint.
+    assert_eq!(
+        request("POST", test, &alpha.token, json!({"base_url":other.url}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(other.count(), 0);
+    assert!(request("GET", endpoint, &beta.token, json!({})).await.1["provider"].is_null());
+    request("POST", endpoint, &alpha.token, json!({"enabled":true})).await;
+    let mut form = other.form();
+    form["enabled"] = json!(true);
+    form["name"] = json!("Beta");
+    request("POST", endpoint, &beta.token, form).await;
+    let (_, b) = request("POST", run, &beta.token, query.clone()).await;
+    assert_eq!(b["ai_usage"]["provider"], "Beta", "{b}");
+    let text =
+        "name: reply\nkind: metric\nmeaning: Reply\nsql:\n  SELECT ai_complete('hello') AS answer";
+    fx.plane.save_definition(&alpha.token, None, text).await?;
+    let ws = fx
+        .plane
+        .save_worksheet(&read, None, "Inbox", "SELECT * FROM metrics.reply")
+        .await?;
+    let board = fx
+        .plane
+        .save_dashboard(&read, None, "Overview", &[ws.id.clone()])
+        .await?;
+    let (_, tile) = request(
+        "POST",
+        "/api/dashboards/refresh-tile",
+        &read,
+        json!({"dashboard_id":board.id,"worksheet_id":ws.id}),
+    )
+    .await;
+    assert_eq!(tile["ai_usage"]["calls"], 1, "{tile}");
+    assert_eq!(tile["definitions_used"][0]["name"], "reply");
+    let (_, failed) = request(
+        "POST",
+        run,
+        &read,
+        json!({"sql":"SELECT ai_complete('401')"}),
+    )
+    .await;
+    assert_eq!(failed["cost_record"]["ai_usage"]["calls"], 1);
+    assert!(!failed.to_string().contains("private-provider-error"));
+    let (_, history) = request("GET", "/api/cost-records", &read, json!({})).await;
+    assert_eq!(history["records"].as_array().unwrap().len(), 2);
+    assert_eq!(history["records"][1], failed["cost_record"]);
+    assert_eq!(history["records"][0]["ai_usage"], tile["ai_usage"]);
+    assert_eq!(provider.count(), 3);
+    assert_eq!(other.count(), 1);
+    fx.plane.update_cost_cap(&alpha.tenant.id, Some(0)).await?;
+    assert_eq!(request("POST", run, &read, query).await.0, 403);
+    assert_eq!(provider.count(), 3);
+    assert_eq!(
+        request("POST", delete, &alpha.token, json!({})).await.0,
+        200
+    );
+    assert_eq!(
+        request("GET", endpoint, &beta.token, json!({})).await.1["provider"]["name"],
+        "Beta"
+    );
+    server.abort();
+    fx.teardown().await
+}

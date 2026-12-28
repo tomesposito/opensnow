@@ -723,3 +723,8 @@ async fn shared_catalog_funnel() -> TestResult {
     task.abort();
     fx.teardown().await
 }
+
+#[path="support/ai_provider.rs"]
+mod ai_provider;
+#[path="support/ai_cases.rs"]
+mod ai_cases;

@@ -341,3 +341,29 @@ impl AsyncScalarUDFImpl for AiFunction {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_provider_time_stops_new_calls_even_during_an_inflight_wave() {
+        let mut budget = Budget::default();
+        budget.reserve().unwrap();
+        budget.reserve().unwrap();
+        budget.since = Some(Instant::now() - Duration::from_secs(61));
+        budget.complete(Ok(Tokens::default()));
+        assert!(budget
+            .reserve()
+            .unwrap_err()
+            .to_string()
+            .contains(TIME_LIMIT));
+        budget.complete(Ok(Tokens::default()));
+        assert!(budget
+            .reserve()
+            .unwrap_err()
+            .to_string()
+            .contains(TIME_LIMIT));
+        assert_eq!(budget.calls, 2);
+    }
+}
