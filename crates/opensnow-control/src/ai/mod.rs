@@ -1,6 +1,8 @@
 //! SQL AI functions. The engine sees only volatile scalar functions. The
 //! execute funnel owns admission, a single statement budget and its receipt.
 mod guard;
+mod management;
+pub use management::Action;
 mod provider;
 mod runtime;
 pub use crate::ai_store::AiStore;

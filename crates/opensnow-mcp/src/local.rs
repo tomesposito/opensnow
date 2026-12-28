@@ -150,6 +150,11 @@ impl LocalDb {
         Ok(opensnow_control::service::classify_sql(sql)?)
     }
 
+    pub async fn ai_provider(&self, action: ai::Action<'_>) -> Result<serde_json::Value, BoxError> {
+        let state = self.engine.lock().await;
+        Ok(AiStore::Local(self.metadata.clone()).manage(action, "", &state.ai, &state.ai_usage).await?)
+    }
+
     pub async fn catalogs(&self, action: Action) -> Result<serde_json::Value, BoxError> {
         let mut state = self.engine.lock().await;
         let LocalEngine { shares, service, .. } = &mut *state;

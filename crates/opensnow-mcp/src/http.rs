@@ -194,6 +194,20 @@ async fn route(server: Option<&HttpServer>, method: &str, path: &str, headers: &
                 })),
             }
         }
+        ("GET", "/api/ai-provider") | ("POST", "/api/ai-provider" | "/api/ai-provider/delete" | "/api/ai-provider/test") => {
+            use opensnow_control::ai::Action;
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            let action = match (method, path) {
+                ("GET", _) => Action::Get,
+                (_, "/api/ai-provider/test") => Action::Test(&json_body),
+                (_, "/api/ai-provider/delete") => Action::Delete,
+                _ => Action::Save(&json_body),
+            };
+            match server.plane.ai_provider(token, action).await {
+                Ok(state) => json_response(200, state),
+                Err(error) => error_response(&error),
+            }
+        }
         ("GET", "/api/attaches") | ("POST", "/api/attaches" | "/api/attaches/refresh" | "/api/attaches/delete") => {
             use opensnow_control::attaches::Action;
             let Some(token) = bearer(headers) else { return auth_failed(); };

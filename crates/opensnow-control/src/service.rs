@@ -273,6 +273,18 @@ impl ControlPlane {
         AiStore::Hosted(self.store.pool().clone(), id.into())
     }
 
+    pub async fn ai_provider(&self, token: &str, action: ai::Action<'_>) -> Result<serde_json::Value> {
+        let p = self.authenticate_token(token).await?;
+        let tenant = self.active_tenant(&p).await?;
+        if action.requires_admin() && (p.role != Role::Admin || !p.has_scope(TokenScope::Write)) {
+            return Err(ControlError::AccessDenied("AI provider management requires an admin with write scope".into()));
+        }
+        let mut state = self.engine.lock().await;
+        self.sync_cost_records(&tenant.id, &mut state).await?;
+        let runtime = state.ai.entry(tenant.id.clone()).or_default();
+        self.ai_store(&tenant.id).manage(action, &p.user_id, runtime, &HashMap::new()).await
+    }
+
     fn attach_store(&self, id: &str) -> AttachStore {
         AttachStore::Hosted(self.store.pool().clone(), id.into())
     }
