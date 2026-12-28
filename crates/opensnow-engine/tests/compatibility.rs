@@ -348,3 +348,14 @@ async fn unsupported_models_error() {
         assert!(err.to_string().contains("Unsupported TO_CHAR"), "{err}");
     }
 }
+
+#[tokio::test]
+async fn positions_feed_slices_and_brackets() {
+    probe(
+        "ARRAY_SLICE(ARRAY[1, 2, 3], -5000000000, 5000000000),
+         ARRAY_SLICE(ARRAY[1, 2, 3], ARRAY_POSITION(ARRAY[1, 2, 3], 2), 3),
+         (ARRAY[10, 20])[ARRAY_POSITION(20, ARRAY[10, 20]) + 1]",
+        &[Some("[1, 2, 3]"), Some("[2, 3]"), Some("20")],
+    )
+    .await;
+}

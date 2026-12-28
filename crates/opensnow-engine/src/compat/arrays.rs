@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use datafusion::{
-    arrow::{
-        array::{Int64Array, UInt64Array},
-        datatypes::DataType,
-    },
+    arrow::{array::Int64Array, datatypes::DataType},
     common::cast::{as_int64_array, as_uint64_array},
     error::Result,
     functions::utils::make_scalar_function,
@@ -47,8 +44,14 @@ impl ScalarUDFImpl for Position {
     fn signature(&self) -> &Signature {
         &self.0
     }
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(DataType::UInt64)
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        // A signed index stays integral when adding 1 for a bracket lookup.
+        // UInt64 + Int64 would instead be promoted to Decimal128.
+        Ok(if types.len() == 2 {
+            DataType::Int64
+        } else {
+            DataType::UInt64
+        })
     }
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -67,11 +70,13 @@ impl ScalarUDFImpl for Position {
                 args.args[1] = args.args[1].cast_to(field.data_type(), None)?;
             }
         }
+        // The delegated kernel still returns unsigned one-based offsets.
+        Arc::make_mut(&mut args.return_field).set_data_type(DataType::UInt64);
         let position = array_position_udf().invoke_with_args(args)?;
         make_scalar_function(
             |values| {
-                let result: UInt64Array =
-                    as_uint64_array(&values[0])?.unary(|n| n.saturating_sub(1));
+                let result: Int64Array =
+                    as_uint64_array(&values[0])?.unary(|n| n.saturating_sub(1) as i64);
                 Ok(Arc::new(result))
             },
             vec![],
@@ -97,20 +102,35 @@ impl ScalarUDFImpl for Slice {
         // Only the three-argument function. Bracket slices and the native
         // four-argument stride overload keep their original bounds.
         if args.args.len() == 3 {
-            for i in [1, 2] {
-                args.args[i] = make_scalar_function(
+            // DataFusion includes both endpoints. Positive offsets count
+            // from one, negative offsets count from the end starting at -1.
+            let large = matches!(
+                args.args[0].data_type(),
+                DataType::LargeList(_) | DataType::LargeListView(_)
+            );
+            let adjust = |value: &ColumnarValue, start: bool| {
+                make_scalar_function(
                     |values| {
-                        let bounds: Int64Array =
-                            as_int64_array(&values[0])?.unary(|n| match (i, n) {
-                                (1, 0..) => n.saturating_add(1),
-                                (2, ..0) => n.saturating_sub(1),
+                        let bounds: Int64Array = as_int64_array(&values[0])?.unary(|n| {
+                            let bound = match (start, n) {
+                                (true, 0..) => n.saturating_add(1),
+                                (false, ..0) => n.saturating_sub(1),
                                 _ => n,
-                            });
+                            };
+                            // Clamp before DataFusion narrows to the list's offset type.
+                            if large {
+                                bound
+                            } else {
+                                bound.clamp(i32::MIN as i64, i32::MAX as i64)
+                            }
+                        });
                         Ok(Arc::new(bounds))
                     },
                     vec![],
-                )(&args.args[i..=i])?;
-            }
+                )(std::slice::from_ref(value))
+            };
+            args.args[1] = adjust(&args.args[1], true)?;
+            args.args[2] = adjust(&args.args[2], false)?;
         }
         array_slice_udf().invoke_with_args(args)
     }

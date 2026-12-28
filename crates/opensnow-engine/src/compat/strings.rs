@@ -95,6 +95,9 @@ fn substring_chars(s: &str, start: i64, len: usize) -> &str {
     };
     let Some((offset, _)) = first else { return "" };
     let tail = &s[offset..];
+    if len >= tail.len() {
+        return tail;
+    }
     match tail.char_indices().nth(len) {
         Some((end, _)) => &tail[..end],
         None => tail,
