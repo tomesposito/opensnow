@@ -36,6 +36,15 @@ const GROUPS: &[(&str, &[Guide])] = &[
         }],
     ),
     (
+        "Dashboards",
+        &[Guide {
+            slug: "build-a-dashboard",
+            title: "Build a dashboard from your worksheets",
+            summary: "Pin saved worksheets to one page and refresh every tile at once.",
+            source: include_str!("../../../../docs/help/build-a-dashboard.md"),
+        }],
+    ),
+    (
         "Define metrics",
         &[Guide {
             slug: "define-a-metric",
@@ -103,6 +112,9 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "ai/05-worksheet.png",
     "usage/01-worksheet-cost.png",
     "usage/02-history.png",
+    "dashboards/01-list.png",
+    "dashboards/02-dashboard.png",
+    "dashboards/03-edit.png",
     "account/01-sign-in.png",
     "account/02-cost-cap.png"
 );
@@ -308,7 +320,11 @@ mod tests {
         assert!(account.contains("<h1>Your account and workspace settings</h1>"));
         assert!(account.contains("Last updated December 28, 2026"));
         assert_eq!(account.matches("src=\"images/account/").count(), 2);
-        let pages = guide + &shared + &ai + &start + &account;
+        let board = html("/help/build-a-dashboard").await;
+        assert!(board.contains("<h1>Build a dashboard from your worksheets</h1>"));
+        assert!(board.contains("Last updated December 28, 2026"));
+        assert_eq!(board.matches("src=\"images/dashboards/").count(), 3);
+        let pages = guide + &shared + &ai + &start + &account + &board;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
