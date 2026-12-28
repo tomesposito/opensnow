@@ -13,7 +13,15 @@ struct Guide {
 
 const GROUPS: &[(&str, &[Guide])] = &[
     ("Getting started", &[]),
-    ("Run a query", &[]),
+    (
+        "Run a query",
+        &[Guide {
+            slug: "check-snowflake-queries",
+            title: "Check a Snowflake query in opensnow",
+            summary: "Try examples for division, arrays, text, dates and random values.",
+            source: include_str!("../../../../docs/help/check-snowflake-queries.md"),
+        }],
+    ),
     (
         "Define metrics",
         &[Guide {
@@ -257,6 +265,8 @@ mod tests {
             assert!(response.body.starts_with(b"\x89PNG\r\n\x1a\n"));
         }
         let notes = html("/help/release-notes").await;
+        assert!(notes.contains("December 28, 2026"));
+        assert!(notes.contains("href=\"/help/check-snowflake-queries\""));
         assert!(notes.contains("December 26, 2026"));
         assert!(notes.contains("href=\"/help/define-a-metric\""));
         assert!(notes.contains("href=\"/help\""));

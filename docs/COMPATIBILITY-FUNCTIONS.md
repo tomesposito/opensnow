@@ -2,7 +2,7 @@
 
 This is the function-level companion to docs/COMPATIBILITY.md. That document covers 37 statements. This one covers functions: the Snowflake functions a migrating workload plausibly calls, and what opensnow does with each one today.
 
-Date of measurement: December 26, 2026. Engine under test: the shipped workspace at DataFusion 54.1.0 and sqlparser 0.62.0 (docs/PINNED-STACK.md). Snowflake behavior is taken from the official documentation at docs.snowflake.com, category pages and function pages, read the same day.
+Original measurement on December 26, 2026. Issue #60 cases rechecked on December 28, 2026. Engine under test: the shipped workspace at DataFusion 54.1.0 and sqlparser 0.62.0 (docs/PINNED-STACK.md). Snowflake behavior is taken from the official documentation at docs.snowflake.com, category pages and function pages, read the same day.
 
 ## How this was measured
 
@@ -15,7 +15,9 @@ Each probe pairs one Snowflake call, written the way a Snowflake user writes it,
 
 The probes ran below the SQL guard. That is the right layer for function coverage: the guard (guard_sql in crates/opensnow-control/src/service.rs) parses with the Generic dialect, qualifies table references, and rejects quoted identifiers, comments, and multi-statement input. It does not touch function calls, so a function that runs in the probe runs the same way through the guarded path, and a function the probe rejects is rejected there too.
 
-One structural finding shapes many rows below. The compat rewrites listed in docs/COMPATIBILITY.md section 2 (DATEADD, DATEDIFF, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, DIV0, FLATTEN over arrays, static PIVOT) are spike-verified rewrite targets. No code in the shipped crates performs them: there is no function-rewrite pass in opensnow-control or opensnow-engine today. A Snowflake user who writes DATEADD gets a planning error, not the rewrite. The rewrite forms themselves were re-probed here and still run on DataFusion 54.1.0 (rows RW01 to RW08 in the working papers), so the documented rewrites are buildable as written, with one exception: the DIV0 rewrite does not preserve Snowflake semantics (see the semantics section).
+The [issue #60 probes](../crates/opensnow-engine/tests/compatibility.rs) run with `cargo test --workspace --test compatibility`. They use the same session factory, including its [function registrations and expression rewrites](../crates/opensnow-engine/src/compat/mod.rs). These function mappings apply to all opensnow query sessions, including PostgreSQL wire clients. The parser and ordinary operators retain their existing rules. The storage writer uses a separate context for mutations.
+
+The DATEADD, DATEDIFF, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, FLATTEN over arrays and static PIVOT rewrites in [the statement list](COMPATIBILITY.md) remain manual. DIV0 now runs directly. Its old rewrite W05 executed but returned NULL for a zero divisor.
 
 ## Status key
 
@@ -27,43 +29,32 @@ One structural finding shapes many rows below. The compat rewrites listed in doc
 
 ## Counts
 
-408 function rows were inventoried across the categories below.
+The original inventory counts 408 functions across the categories below. The update moves ten differing functions and one gap (DIV0) to runs as written on the tested calls. Operators are counted separately. A passing probe covers the argument forms shown in the evidence column.
 
 | Status | Rows |
 | --- | --- |
-| Runs as written | 124 |
+| Runs as written | 135 |
 | Runs via rewrite | 3 |
-| Semantics differ | 10 |
-| Gap | 204 |
+| Semantics differ | 0 |
+| Gap | 203 |
 | Unverified | 67 |
 
 Most gaps are missing names where DataFusion has the same function under a Postgres name (string_agg for LISTAGG, approx_distinct for APPROX_COUNT_DISTINCT, ends_with for ENDSWITH). Those are cheap compat-layer work: a name registry and, for a few, argument reshaping. The expensive gaps are the semi-structured family, which needs a VARIANT story, and the date arithmetic family, which needs the rewrite layer built.
 
-## Semantics differ: the headline list
+## Issue #60 results
 
-These ten functions, two operators, and one documented rewrite return wrong answers silently today. Each row names the probe and both values.
+The eleven function cases now match the tested Snowflake values. The category tables below give the evidence, including the extra RIGHT and numeric TO_CHAR probes. Two operators still differ. Each needs a D-02 decision because the engine sees the same SQL for both dialects.
 
-| Call | Snowflake returns | opensnow returns |
-| --- | --- | --- |
-| 7 / 2 (integer division) | 3.5 | 3 |
-| ARRAY[10, 20, 30] subscript [0] / [1] | 10 / 20 (0-based) | NULL / 10 (1-based, 0 yields NULL, no error) |
-| CONCAT('a', NULL) | NULL (any NULL argument makes the result NULL) | 'a' (NULL arguments are ignored, Postgres rule) |
-| REGEXP_REPLACE('abc123', '[0-9]', '#') | 'abc###' (all occurrences) | 'abc#23' (first occurrence only) |
-| LEFT('abc', -1) | empty string (negative length) | 'ab' (all but the last character, Postgres rule) |
-| SUBSTRING('abcdef', -2) | 'ef' (negative start counts from the end) | 'abcdef' (Postgres rule) |
-| DATE_TRUNC('month', DATE '2024-03-15') | DATE 2024-03-01 | TIMESTAMP 2024-03-01 00:00:00 (value equal, type differs) |
-| ARRAY_POSITION(ARRAY[10, 20, 30], 20) | 1 (0-based) | 2 (1-based) |
-| ARRAY_REMOVE(ARRAY[1, 2, 2, 3], 2) | [1, 3] (all occurrences) | [1, 2, 3] (first occurrence only) |
-| ARRAY_SLICE(ARRAY[1, 2, 3, 4], 1, 3) | [2, 3] (0-based, end exclusive) | [1, 2, 3] (1-based, end inclusive) |
-| TO_CHAR(DATE '2024-04-05', 'Mon DD, YYYY') | 'Apr 05, 2024' | 'Mon DD, YYYY' (the format text itself; Snowflake format models are not interpreted, and nothing errors) |
-| RANDOM() | a 64-bit integer | a Float64 in [0, 1) |
-| DIV0 rewrite: 10 / NULLIF(0, 0) | DIV0(10, 0) is 0 | NULL (the documented rewrite W05 in docs/COMPATIBILITY.md does not preserve DIV0 semantics) |
+| Operator | Snowflake | opensnow | Decision for Tom |
+| --- | --- | --- | --- |
+| `7 / 2` | 3.5 | 3 | Changing integer division globally would change Postgres integer quotients and result types. Keep the core rule or select fractional division by dialect? Use `7::DOUBLE / 2` for 3.5 today. |
+| `(ARRAY[10, 20, 30])[0]` and `[1]` | 10 and 20 | NULL and 10 | Changing subscripts globally would shift every one-based Postgres lookup. Keep one-based brackets or select the base by dialect? Use `[1]` and `[2]` for 10 and 20 today. |
 
 Two near misses were checked and cleared. MOD: Snowflake MOD uses truncation-based division, so MOD(-10, 3) is -1, and the opensnow % operator also gives -1 (probe SUP01). The MOD function name is a gap, its semantics through % are not. The || operator returns NULL when an argument is NULL, matching Snowflake (probe STR76); only the CONCAT function form differs.
 
 ## Numeric functions
 
-Source: Snowflake numeric functions category page. 36 rows: 29 run, 7 gaps.
+Source: Snowflake numeric functions category page. 36 rows: 30 run, 6 gaps.
 
 | Function | Status | Evidence |
 | --- | --- | --- |
@@ -73,7 +64,7 @@ Source: Snowflake numeric functions category page. 36 rows: 29 run, 7 gaps.
 | ROUND | Runs as written | ROUND(2.5) = 3, ROUND(-2.5) = -3, ROUND(3.145, 2) = 3.15, ROUND(125.0, -2) = 100 |
 | TRUNC | Runs as written | TRUNC(3.99) = 3 |
 | TRUNCATE | Gap | Invalid function 'truncate'; the TRUNC spelling runs |
-| DIV0 | Gap | Invalid function 'div0'; documented rewrite exists but changes semantics (see headline list) |
+| DIV0 | Runs as written | `DIV0(10, 0)` = 0, `DIV0(7, 2)` = 3.5 and `DIV0(1, NULL)` = NULL. Uses double precision. See [SF14](COMPATIBILITY.md#sf14--div0) for the W05 correction. |
 | DIV0NULL | Gap | Invalid function 'div0null' |
 | MOD | Gap | Invalid function 'mod'; the % operator matches Snowflake MOD semantics (truncation-based) |
 | SIGN | Gap | Invalid function 'sign' |
@@ -88,11 +79,11 @@ Source: Snowflake numeric functions category page. 36 rows: 29 run, 7 gaps.
 | LOG | Runs as written | LOG(2, 8) = 3 (base first, as in Snowflake) |
 | ACOS, ACOSH, ASIN, ASINH, ATAN, ATAN2, ATANH, COS, COSH, COT, DEGREES, PI, RADIANS, SIN, SINH, TAN, TANH | Runs as written | Probed at standard points (0, 1, pi); all values match the documented results |
 
-Operator note: / on two integers is integer division in opensnow and decimal division in Snowflake (headline list). % matches Snowflake MOD.
+Operator note: / on two integers is integer division in opensnow and decimal division in Snowflake (see issue #60 results). % matches Snowflake MOD.
 
 ## String and binary functions
 
-Source: Snowflake string and binary functions category page, minus its AI section (excluded below). 84 rows: 28 run, 4 semantics differ, 40 gaps, 12 unverified.
+Source: Snowflake string and binary functions category page, minus its AI section (excluded below). 84 rows: 32 run, 40 gaps, 12 unverified.
 
 | Function | Status | Evidence |
 | --- | --- | --- |
@@ -100,7 +91,7 @@ Source: Snowflake string and binary functions category page, minus its AI sectio
 | BIT_LENGTH | Runs as written | BIT_LENGTH('abc') = 24 |
 | CHR | Runs as written | CHR(65) = 'A' |
 | CHAR | Gap | Invalid function 'char'; CHR runs |
-| CONCAT | Semantics differ | Headline list (NULL handling) |
+| CONCAT | Runs as written | `CONCAT('a', NULL)` and `CONCAT('x', NULL, 'z')` both return NULL. |
 | CONCAT_WS | Runs as written | CONCAT_WS('-', 'a', 'b') = 'a-b' |
 | INSERT | Gap | Invalid function 'insert' (string overlay function) |
 | LENGTH | Runs as written | LENGTH('hello') = 5 |
@@ -136,7 +127,7 @@ Source: Snowflake string and binary functions category page, minus its AI sectio
 | REGEXP_EXTRACT_ALL | Gap | Invalid function 'regexp_extract_all' |
 | REGEXP_INSTR | Runs as written | REGEXP_INSTR('abcabc', 'bc') = 2 |
 | REGEXP_LIKE | Runs as written | REGEXP_LIKE('abc', 'b') = true |
-| REGEXP_REPLACE | Semantics differ | Headline list (first occurrence only) |
+| REGEXP_REPLACE | Runs as written | `REGEXP_REPLACE('abc123', '[0-9]', '#')` = `abc###`. Three arguments replace every match. A fourth argument still supplies explicit flags. |
 | REGEXP_SUBSTR | Gap | Invalid function 'regexp_substr' |
 | REGEXP_SUBSTR_ALL | Gap | Invalid function 'regexp_substr_all' |
 | CHARINDEX | Gap | Invalid function 'charindex'; POSITION runs |
@@ -150,11 +141,11 @@ Source: Snowflake string and binary functions category page, minus its AI sectio
 | ILIKE ANY | Gap | Planner: ANY in LIKE expression is not implemented |
 | LIKE ALL | Unverified | Not probed; the ANY forms fail in the planner, the ALL form was not run separately |
 | JAROWINKLER_SIMILARITY | Gap | Invalid function 'jarowinkler_similarity' |
-| LEFT | Semantics differ | Headline list (negative length); LEFT('abcdef', 3) = 'abc' runs |
+| LEFT | Runs as written | `LEFT('abc', -1)` returns an empty string. `LEFT('éab', 1)` = `é`. |
 | POSITION | Runs as written | POSITION('bc' IN 'abcabc') = 2 |
 | REPLACE | Runs as written | REPLACE('aaa', 'a', 'b') = 'bbb' |
-| RIGHT | Runs as written | RIGHT('abcdef', 3) = 'def'; the negative length case was not probed |
-| SUBSTR, SUBSTRING | Semantics differ | Headline list (negative start); SUBSTRING('abcdef', 2, 3) = 'bcd' runs |
+| RIGHT | Runs as written | `RIGHT('abc', -1)` returns an empty string. `RIGHT('éab', 2)` = `ab`. |
+| SUBSTR, SUBSTRING | Runs as written | `SUBSTRING('abcdef', -2)` and `SUBSTR('abcdef', -2)` both return `ef`. Negative starts count characters from the end. |
 | COMPRESS | Gap | Invalid function 'compress' |
 | DECOMPRESS_BINARY, DECOMPRESS_STRING | Unverified | Not probed; the family representative COMPRESS is absent |
 | BASE64_ENCODE | Gap | Invalid function 'base64_encode' |
@@ -182,7 +173,7 @@ Source: Snowflake string and binary functions category page, minus its AI sectio
 
 ## Date and time functions
 
-Source: Snowflake date and time functions category page. 47 rows: 5 run, 1 semantics differ, 41 gaps. This is the weakest common category, and it is the one migrants hit first.
+Source: Snowflake date and time functions category page. 47 rows: 6 run, 41 gaps. This is the weakest common category, and it is the one migrants hit first.
 
 | Function | Status | Evidence |
 | --- | --- | --- |
@@ -204,7 +195,7 @@ Source: Snowflake date and time functions category page. 47 rows: 5 run, 1 seman
 | TIMEADD, TIMESTAMPADD | Gap | Aliases of DATEADD; both names invalid |
 | TIMEDIFF, TIMESTAMPDIFF | Gap | Aliases of DATEDIFF; both names invalid |
 | MONTHS_BETWEEN | Gap | Invalid function 'months_between' |
-| DATE_TRUNC | Semantics differ | Headline list (returns TIMESTAMP for DATE input); the month and week values themselves match, week truncating to Monday |
+| DATE_TRUNC | Runs as written | `DATE_TRUNC('month', DATE '2024-03-15')` returns DATE 2024-03-01. An hour truncation of a TIMESTAMP keeps its timestamp type. |
 | TIME_SLICE | Gap | Invalid function 'time_slice' |
 | CONVERT_TIMEZONE | Gap | Invalid function 'convert_timezone' |
 | TO_DATE | Runs as written | TO_DATE('2024-03-15') = 2024-03-15 |
@@ -307,9 +298,9 @@ Source: Snowflake window functions category page. 17 rows: 13 run, 4 gaps. Aggre
 
 ## Semi-structured and structured data functions
 
-Source: Snowflake semi-structured and structured data functions category page. 59 rows: 14 run, 3 via rewrite, 3 semantics differ, 31 gaps, 8 unverified.
+Source: Snowflake semi-structured and structured data functions category page. 59 rows: 17 run, 3 via rewrite, 31 gaps, 8 unverified.
 
-The shape of this section is the VARIANT type. opensnow has no VARIANT, OBJECT, or semi-structured ARRAY type today: JSON lands as text (the events.payload column in the probes is a string), and the engine's arrays and structs are typed Arrow values. The ARRAY_ functions that run do so on typed lists, and their results match Snowflake on the probe values, with the three indexing and removal exceptions in the headline list. Everything that starts from PARSE_JSON has nowhere to land.
+The shape of this section is the VARIANT type. opensnow has no VARIANT, OBJECT, or semi-structured ARRAY type today: JSON lands as text (the events.payload column in the probes is a string), and the engine's arrays and structs are typed Arrow values. The ARRAY_ functions that run do so on typed lists, and their results match Snowflake on the probe values. Bracket subscripts remain one-based. Everything that starts from PARSE_JSON has nowhere to land.
 
 | Function | Status | Evidence |
 | --- | --- | --- |
@@ -346,14 +337,14 @@ The shape of this section is the VARIANT type. opensnow has no VARIANT, OBJECT, 
 | ARRAY_INTERSECTION | Gap | Invalid function 'array_intersection'; DataFusion array_intersect exists under another name |
 | ARRAY_MAX | Runs as written | ARRAY_MAX(ARRAY[1, 5, 3]) = 5 |
 | ARRAY_MIN | Runs as written | ARRAY_MIN(ARRAY[1, 5, 3]) = 1 |
-| ARRAY_POSITION | Semantics differ | Headline list (1-based against Snowflake 0-based) |
+| ARRAY_POSITION | Runs as written | `ARRAY_POSITION(ARRAY[10, 20, 30], 20)` = 1. Also accepts [Snowflake’s value-first order](https://docs.snowflake.com/en/sql-reference/functions/array_position). Two arguments give a zero-based position or NULL for no match. The three-argument overload stays one-based. |
 | ARRAY_PREPEND | Gap | The name is registered but the probe forms fail at planning for both Int64 and Float64 lists ('array_prepend does not support type ...'), so no Snowflake-shaped call ran |
-| ARRAY_REMOVE | Semantics differ | Headline list (first occurrence only) |
+| ARRAY_REMOVE | Runs as written | `ARRAY_REMOVE(ARRAY[1, 2, 2, 3], 2)` = `[1, 3]`. Removes every match. |
 | ARRAY_REMOVE_AT | Gap | Invalid function 'array_remove_at' |
 | ARRAY_REPEAT | Runs as written | ARRAY_REPEAT(1, 3) = [1, 1, 1] |
 | ARRAY_REVERSE | Runs as written | ARRAY_REVERSE(ARRAY[1, 2, 3]) = [3, 2, 1] |
 | ARRAY_SIZE | Gap | Invalid function 'array_size'; DataFusion array_length and cardinality exist |
-| ARRAY_SLICE | Semantics differ | Headline list (1-based, end inclusive) |
+| ARRAY_SLICE | Runs as written | `ARRAY_SLICE(ARRAY[1, 2, 3, 4], 1, 3)` = `[2, 3]`. Zero-based start and exclusive end. Negative bounds count from the end. Bracket slices and the stride overload are unchanged. |
 | ARRAY_SORT | Runs as written | ARRAY_SORT(ARRAY[3, 1, 2]) = [1, 2, 3] |
 | ARRAY_TO_STRING | Runs as written | ARRAY_TO_STRING(ARRAY[1, 2, 3], '-') = '1-2-3' |
 | ARRAYS_OVERLAP | Runs as written | ARRAYS_OVERLAP(ARRAY[1, 2], ARRAY[2, 3]) = true |
@@ -407,13 +398,13 @@ Source: Snowflake conditional expression functions page. 26 rows: 12 run, 11 gap
 
 ## Conversion functions
 
-Source: Snowflake conversion functions category page. 18 rows counted here: 2 run, 1 semantics differ, 12 gaps, 3 unverified. TO_DATE, TO_TIME, TO_TIMESTAMP and their TRY_ forms are counted in the date and time section; TO_ARRAY, TO_OBJECT, and TO_VARIANT are counted in the semi-structured section.
+Source: Snowflake conversion functions category page. 18 rows counted here: 3 run, 12 gaps, 3 unverified. TO_DATE, TO_TIME, TO_TIMESTAMP and their TRY_ forms are counted in the date and time section; TO_ARRAY, TO_OBJECT, and TO_VARIANT are counted in the semi-structured section.
 
 | Function | Status | Evidence |
 | --- | --- | --- |
 | CAST, :: | Runs as written | Statements PG02 and CNV probes |
 | TRY_CAST | Runs as written | Statement SF13, re-verified on DataFusion 54.1.0 |
-| TO_CHAR | Semantics differ | Headline list: Snowflake format models are not interpreted. For a date input the format text comes back as the value; for a numeric input the call errors on argument types. TO_CHAR without a format model was not probed |
+| TO_CHAR | Runs as written | `TO_CHAR(DATE '2024-04-05', 'Mon DD, YYYY')` = `Apr 05, 2024`. `TO_CHAR(1234.5, 'FM9,999.00')` = `1,234.50`. See the supported models below. |
 | TO_VARCHAR | Gap | Invalid function 'to_varchar'; TO_CHAR exists but see the row above |
 | TO_BINARY | Gap | Invalid function 'to_binary' |
 | TRY_TO_BINARY | Gap | Invalid function 'try_to_binary' |
@@ -426,6 +417,12 @@ Source: Snowflake conversion functions category page. 18 rows counted here: 2 ru
 | TO_DECFLOAT | Gap | Invalid function 'to_decfloat'; opensnow has no DECFLOAT type |
 | TRY_TO_DECFLOAT | Unverified | Not probed |
 | TRY_TO_NUMBER, TRY_TO_NUMERIC | Unverified | Not probed; the TRY_TO_DECIMAL spelling is absent |
+
+### TO_CHAR formats
+
+The two-argument form supports a subset of [Snowflake format models](https://docs.snowflake.com/en/sql-reference/sql-format-models). Date and time tokens include `YYYY`, `YY`, `MMMM`, `MON`, `MM`, `DD`, `DY`, `HH24`, `HH12`, `HH`, `MI`, `SS`, `AM` and `PM`. Models with `%` still use the native strftime formatter.
+
+Fixed-point numeric masks accept `0` and `9`, a decimal point (`.` or `D`), grouping (`,` or `G`), an optional leading `$` and the `FM` prefix for compact output. Without `FM`, positive numbers reserve a space for the sign. Unsupported models such as `XXXX` raise an error. The one-argument form was not probed.
 
 ## Context functions
 
@@ -480,7 +477,7 @@ Source: Snowflake functions list, bitwise category. 6 rows, all gaps by name. Da
 
 | Function | Status | Evidence |
 | --- | --- | --- |
-| RANDOM | Semantics differ | Headline list: opensnow returns a Float64 in [0, 1), Snowflake returns a 64-bit integer (type confirmed by a typeof probe) |
+| RANDOM | Runs as written | `RANDOM()` returns signed 64-bit integers. The probe checks the Arrow type and variation over 16 rows. Seeded calls are outside this probe. |
 | RANDSTR | Gap | Invalid function 'randstr' |
 | SEQ1, SEQ2, SEQ4, SEQ8 | Gap | SEQ1 probed: invalid function; the family only makes sense with GENERATOR, also a gap |
 | GENERATOR | Gap | Table function form not implemented |
@@ -489,7 +486,7 @@ Source: Snowflake functions list, bitwise category. 6 rows, all gaps by name. Da
 
 The work falls in five buckets, in the order a migrant feels them:
 
-1. Fix the silent differences first (the headline list). They are correctness bugs in waiting: a migrated query runs and returns numbers that are wrong in ways nobody sees. Integer division, array indexing and slicing, REGEXP_REPLACE, CONCAT NULL handling, SUBSTRING and LEFT edge rules, DATE_TRUNC's return type, TO_CHAR format models, RANDOM's return type, and the DIV0 rewrite.
+1. Resolve the two operator decisions in the issue #60 results before changing integer division or bracket indexing. Keep the function probes as regression tests.
 2. Build the rewrite layer the statement document already describes. DATEADD, DATEDIFF per unit, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, and FLATTEN over arrays have verified rewrite targets and no code. Building the layer also unlocks the alias names (TIMEADD, TIMEDIFF, and friends).
 3. Register the Snowflake names where DataFusion already has the function: string_agg for LISTAGG (with WITHIN GROUP argument shaping), approx_distinct, ends_with, starts_with, chr for CHAR, uuid for UUID_STRING, levenshtein for EDITDISTANCE, flatten for ARRAY_FLATTEN, array_intersect for ARRAY_INTERSECTION, the bitwise names, the _AGG aggregate names, VARIANCE spellings, TRUNCATE, and the extraction functions (YEAR, MONTH, DAY, and family) over DATE_PART. Each registration needs a probe of its own before it is claimed.
 4. The date arithmetic and conversion families as real functions: DATEADD and DATEDIFF with boundary counting, ADD_MONTHS with end-of-month rules, the FROM_PARTS constructors, the TRY_TO_ conversions that return NULL instead of erroring, and the TO_ numeric and boolean conversions.
