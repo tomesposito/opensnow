@@ -3,9 +3,9 @@
 mod guard;
 mod provider;
 mod runtime;
+pub use crate::ai_store::AiStore;
 pub use guard::check_sql;
 pub use runtime::{AiRuntime, Receipt, Statement};
-pub use crate::ai_store::AiStore;
 
 use crate::{ControlError, Result};
 use serde::{Deserialize, Serialize};
@@ -78,3 +78,25 @@ const FUNCTIONS: [Function; 5] = [
     Function {name:"ai_classify", signature:"ai_classify(text, categories) returns text", instruction:Some("Classify the text. Return exactly one of these comma-separated categories: "), max_tokens:16, arity:2},
     Function {name:"ai_extract", signature:"ai_extract(text, question) returns text", instruction:Some("Answer the following question using only the text. Return only the answer. Question: "), max_tokens:512, arity:2},
 ];
+
+impl AiStore {
+    /// Refresh the authoritative row while holding the engine lock. This
+    /// also covers a catalog reopened by another process since registration.
+    pub async fn admit(
+        &self,
+        runtime: &std::sync::Arc<AiRuntime>,
+        local: &std::collections::HashMap<u64, (u64, AiUsage)>,
+    ) -> Result<Statement> {
+        let config = self.load().await?;
+        let capped = config
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.monthly_token_cap.is_some());
+        runtime.configure(config);
+        let tokens = if capped {
+            self.month(local).await?.tokens
+        } else {
+            0
+        };
+        runtime.begin(tokens)
+    }
+}

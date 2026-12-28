@@ -18,13 +18,13 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
-    pub fn new(result: opensnow_engine::QueryResult, definitions: Vec<Definition>) -> Self {
+    pub fn new(result: opensnow_engine::QueryResult, definitions: Vec<Definition>, ai_usage: Option<AiUsage>) -> Self {
         Self {
             batches: result.batches,
             schema: result.schema,
             rows_affected: result.rows_affected,
             outcome: result.outcome,
-            ai_usage: None,
+            ai_usage,
             definitions_used: definitions.iter().map(Definition::reference).collect(),
             definitions,
         }

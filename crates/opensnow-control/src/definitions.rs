@@ -315,6 +315,7 @@ pub fn guard_prepared_sql(namespace: &str, sql: &str) -> Result<()> {
 }
 
 pub fn guard_prepared_with_attaches(namespace: &str, sql: &str, attaches: &[String]) -> Result<()> {
+    crate::ai::check_sql(sql)?;
     if sql.to_ascii_lowercase().contains("metrics") {
         let (shape, _) = expand(sql, None)?;
         crate::service::guard_sql_with_attaches(namespace, &shape, attaches)?;
