@@ -21,6 +21,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 struct LocalEngine {
     service: EngineService,
     shares: Registry,
+    ai_usage: std::collections::HashMap<u64, (u64, opensnow_control::ai::AiUsage)>,
     refs: std::collections::HashMap<u64, Vec<MetricRef>>,
 }
 
@@ -61,6 +62,15 @@ impl LocalDb {
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, sql_text TEXT NOT NULL, chart_spec TEXT, latest_tile_result TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );
+             CREATE TABLE IF NOT EXISTS opensnow_ai_providers (
+                id TEXT PRIMARY KEY CHECK (id = 'local'),
+                name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL,
+                credential TEXT NOT NULL, monthly_token_cap INTEGER CHECK (monthly_token_cap > 0),
+                enabled BOOLEAN NOT NULL DEFAULT false,
+                last_error TEXT, last_error_at TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             );
              CREATE TABLE IF NOT EXISTS opensnow_catalog_attaches (
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL UNIQUE, catalog_url TEXT NOT NULL, warehouse TEXT NOT NULL,
@@ -84,7 +94,7 @@ impl LocalDb {
              );",
         ).execute(&metadata).await?;
         let shares = Registry::local(metadata.clone(), engine.context(LOCAL_TENANT)?).await?;
-        Ok(Self { engine: Mutex::new(LocalEngine { shares, service: engine, refs: Default::default() }), storage, metadata, root })
+        Ok(Self { engine: Mutex::new(LocalEngine { shares, service: engine, ai_usage: Default::default(), refs: Default::default() }), storage, metadata, root })
     }
 
     /// Runs one statement through the hosted guard, so table names are
@@ -158,6 +168,7 @@ impl LocalDb {
     pub async fn cost_records(&self) -> Result<Vec<CostRecord>, BoxError> {
         let engine = self.engine.lock().await;
         Ok(engine.service.cost_records(LOCAL_TENANT)?.into_iter().map(|record| CostRecord {
+            ai_usage: engine.ai_usage.get(&record.seq).map(|(_,u)| u.clone()),
             metric_refs: engine.refs.get(&record.seq).cloned().unwrap_or_default(), record,
         }).collect())
     }

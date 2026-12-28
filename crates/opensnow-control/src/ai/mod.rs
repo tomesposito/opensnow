@@ -4,7 +4,8 @@ mod guard;
 mod provider;
 mod runtime;
 pub use guard::check_sql;
-pub use runtime::AiRuntime;
+pub use runtime::{AiRuntime, Receipt, Statement};
+pub use crate::ai_store::AiStore;
 
 use crate::{ControlError, Result};
 use serde::{Deserialize, Serialize};

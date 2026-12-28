@@ -58,6 +58,18 @@ CREATE TABLE IF NOT EXISTS query_cost_records (
 );
 CREATE INDEX IF NOT EXISTS query_cost_tenant_idx ON query_cost_records (tenant_id, seq);
 ALTER TABLE query_cost_records ADD COLUMN IF NOT EXISTS metric_refs JSONB;
+ALTER TABLE query_cost_records ADD COLUMN IF NOT EXISTS ai_usage JSONB;
+CREATE TABLE IF NOT EXISTS ai_providers (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL UNIQUE REFERENCES tenants(id),
+    name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL,
+    credential TEXT NOT NULL, monthly_token_cap BIGINT CHECK (monthly_token_cap > 0),
+    enabled BOOLEAN NOT NULL DEFAULT false,
+    last_error TEXT, last_error_at TIMESTAMPTZ,
+    created_by TEXT NOT NULL REFERENCES users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS catalog_attaches (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL REFERENCES tenants(id),
@@ -261,14 +273,15 @@ impl ControlStore {
         let bytes = i64::try_from(record.bytes_returned).map_err(|_| ControlError::InvalidInput("cost record bytes too large".into()))?;
         let started = i64::try_from(record.started_at_unix_ms).map_err(|_| ControlError::InvalidInput("cost record timestamp too large".into()))?;
         sqlx::query(
-            "INSERT INTO query_cost_records (tenant_id, seq, sql_text, service, kind, status, rows_returned, bytes_returned, elapsed_ms, vcpu_seconds, cost_dollars, started_at_unix_ms, metric_refs) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (tenant_id, seq) DO NOTHING",
+            "INSERT INTO query_cost_records (tenant_id, seq, sql_text, service, kind, status, rows_returned, bytes_returned, elapsed_ms, vcpu_seconds, cost_dollars, started_at_unix_ms, metric_refs, ai_usage) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (tenant_id, seq) DO NOTHING",
         )
         .bind(tenant_id).bind(seq).bind(&record.sql).bind(&record.service)
         .bind(record.kind.as_str()).bind(record.status.as_str())
         .bind(rows).bind(bytes).bind(record.elapsed.as_secs_f64() * 1000.0)
         .bind(record.vcpu_seconds).bind(record.cost_dollars).bind(started)
         .bind((!record.metric_refs.is_empty()).then(|| sqlx::types::Json(&record.metric_refs)))
+        .bind(record.ai_usage.as_ref().map(sqlx::types::Json))
         .execute(&self.pool).await?;
         Ok(())
     }
@@ -285,7 +298,7 @@ impl ControlStore {
     /// filter is in the query itself, as everywhere in this crate.
     pub async fn list_cost_records(&self, tenant_id: &str) -> Result<Vec<CostRecord>> {
         let rows = sqlx::query(
-            "SELECT seq, sql_text, service, kind, status, rows_returned, bytes_returned, elapsed_ms, vcpu_seconds, cost_dollars, started_at_unix_ms, metric_refs \
+            "SELECT seq, sql_text, service, kind, status, rows_returned, bytes_returned, elapsed_ms, vcpu_seconds, cost_dollars, started_at_unix_ms, metric_refs, ai_usage \
              FROM query_cost_records WHERE tenant_id = $1 ORDER BY seq",
         ).bind(tenant_id).fetch_all(&self.pool).await?;
         let mut records = Vec::with_capacity(rows.len());
@@ -403,7 +416,8 @@ fn cost_record_from_row(tenant_id: &str, row: &sqlx::postgres::PgRow) -> Result<
         cost_dollars: row.try_get("cost_dollars")?,
     };
     let refs: Option<sqlx::types::Json<Vec<crate::MetricRef>>> = row.try_get("metric_refs")?;
-    Ok(CostRecord { record, metric_refs: refs.map(|r| r.0).unwrap_or_default() })
+    let ai: Option<sqlx::types::Json<crate::ai::AiUsage>> = row.try_get("ai_usage")?;
+    Ok(CostRecord { record, ai_usage: ai.map(|a| a.0), metric_refs: refs.map(|r| r.0).unwrap_or_default() })
 }
 
 /// Inputs for the single-transaction provisioning inserts.

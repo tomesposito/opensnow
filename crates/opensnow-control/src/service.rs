@@ -568,6 +568,7 @@ impl ControlPlane {
         if let Some(record) = charge {
             let cost = CostRecord {
                 record,
+                ai_usage: None,
                 metric_refs: definitions.iter().map(Definition::reference).collect(),
             };
             state.pending.entry(principal.tenant_id.clone()).or_default().push_back(cost.clone());
