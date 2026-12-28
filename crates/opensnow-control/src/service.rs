@@ -250,6 +250,8 @@ impl ControlPlane {
         self.sync_cost_records(&tenant.id, state).await?;
         let engine = &mut state.service;
         if engine.is_registered(&tenant.id) { return Ok(()); }
+        let runtime = state.ai.entry(tenant.id.clone()).or_default();
+        self.ai_store(&tenant.id).restore(runtime).await?;
         let last_seq = self.store.max_cost_seq(&tenant.id).await?;
         engine.register_tenant_with_cost_sequence(tenant.id.clone(), ResourceGroup {
             cost_cap_units: tenant.cost_cap_units, ..ResourceGroup::default()
@@ -259,6 +261,7 @@ impl ControlPlane {
         engine.context(&tenant.id)
             .map_err(ControlError::from)?
             .register_catalog("ice", Arc::new(provider));
+        runtime.register(engine.context(&tenant.id)?);
         let registry = Registry::restore(self.attach_store(&tenant.id), engine.context(&tenant.id)?).await;
         match registry {
             Ok(registry) => { state.shares.insert(tenant.id.clone(), registry); Ok(()) },

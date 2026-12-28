@@ -80,6 +80,11 @@ const FUNCTIONS: [Function; 5] = [
 ];
 
 impl AiStore {
+    pub async fn restore(&self, runtime: &AiRuntime) -> Result<()> {
+        runtime.configure(self.load().await?);
+        Ok(())
+    }
+
     /// Refresh the authoritative row while holding the engine lock. This
     /// also covers a catalog reopened by another process since registration.
     pub async fn admit(

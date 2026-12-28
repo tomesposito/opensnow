@@ -95,8 +95,11 @@ impl LocalDb {
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );",
         ).execute(&metadata).await?;
+        let ai = Arc::new(AiRuntime::default());
+        AiStore::Local(metadata.clone()).restore(&ai).await?;
+        ai.register(engine.context(LOCAL_TENANT)?);
         let shares = Registry::local(metadata.clone(), engine.context(LOCAL_TENANT)?).await?;
-        Ok(Self { engine: Mutex::new(LocalEngine { shares, ai: Arc::default(), service: engine, ai_usage: Default::default(), refs: Default::default() }), storage, metadata, root })
+        Ok(Self { engine: Mutex::new(LocalEngine { shares, ai, service: engine, ai_usage: Default::default(), refs: Default::default() }), storage, metadata, root })
     }
 
     /// Runs one statement through the hosted guard, so table names are
