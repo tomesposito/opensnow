@@ -2,6 +2,10 @@
 
 ## December 28, 2026
 
+### New
+
+- [Turn on AI functions with your own provider](turn-on-ai-functions.md). Admins can connect a provider or a local model server. Summarize text, score sentiment, pick a label or ask a question from SQL. Check History for each query’s calls and reported tokens.
+
 ### Fixed
 
 - [Check division and array positions in a Snowflake query](check-snowflake-queries.md). `DIV0` gives zero for a zero divisor. Array searches and slices start at zero, and `ARRAY_REMOVE` removes every match. Square brackets still start at one.

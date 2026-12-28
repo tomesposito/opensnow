@@ -20,6 +20,11 @@ const GROUPS: &[(&str, &[Guide])] = &[
             title: "Check a Snowflake query in opensnow",
             summary: "Try examples for division, arrays, text, dates and random values.",
             source: include_str!("../../../../docs/help/check-snowflake-queries.md"),
+        }, Guide {
+            slug: "turn-on-ai-functions",
+            title: "Turn on AI functions with your own provider",
+            summary: "Connect and test a model, summarize five tickets and check the calls in History.",
+            source: include_str!("../../../../docs/help/turn-on-ai-functions.md"),
         }],
     ),
     (
@@ -64,7 +69,10 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "definitions/10-export.png",
     "shared/02-attach.png",
     "shared/03-catalog.png",
-    "shared/05-worksheet.png"
+    "shared/05-worksheet.png",
+    "ai/03-connect.png",
+    "ai/04-enable.png",
+    "ai/05-worksheet.png"
 );
 
 fn wants_markdown(headers: &[(String, String)]) -> bool {
@@ -257,7 +265,10 @@ mod tests {
         assert!(guide.contains("src=\"images/definitions/02-list.png\""));
         let shared = html("/help/connect-shared-data").await;
         assert_eq!(shared.matches("src=\"images/shared/").count(), 3);
-        let pages = guide + &shared;
+        let ai = html("/help/turn-on-ai-functions").await;
+        assert_eq!(ai.matches("src=\"images/ai/").count(), 3);
+        assert!(ai.contains("ORDER BY id LIMIT 5"));
+        let pages = guide + &shared + &ai;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
@@ -266,6 +277,7 @@ mod tests {
         }
         let notes = html("/help/release-notes").await;
         assert!(notes.contains("December 28, 2026"));
+        assert!(notes.contains("href=\"/help/turn-on-ai-functions\""));
         assert!(notes.contains("href=\"/help/check-snowflake-queries\""));
         assert!(notes.contains("December 26, 2026"));
         assert!(notes.contains("href=\"/help/define-a-metric\""));

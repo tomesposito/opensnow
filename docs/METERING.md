@@ -32,6 +32,36 @@ number starting at 1:
   truthful scanned figure, so we do not claim one.
 - allocated vCPU-seconds and cost in dollars, below.
 
+## Provider usage
+
+The nullable `ai_usage` JSONB column is on the same cost record as
+`metric_refs`. Both `query` and `execute_write` include it beside
+`definitions_used`. When no calls ran it is null. A typical value is
+
+```json
+{"provider":"Support","model":"ticket-summary","calls":5,"prompt_tokens":240,"completion_tokens":60}
+```
+
+Calls include failed requests. Token totals include only counts reported
+by the provider. A count stays null when unreported. A failed statement
+returns no partial results. Its history still includes calls already made.
+Provider charges stay outside `cost_dollars` and the rows cap. No tokens
+are estimated. The optional monthly cap checks recorded input plus output
+tokens for the tenant in the UTC calendar month at admission. A statement
+can cross the cap. A subsequent AI statement is refused without a record.
+Local query history and its usage map live in memory for the open database.
+
+At most eight AI expressions may occur per statement. The functions share
+100 calls and 60 seconds of provider time across partitions. Time measures
+the union of periods with calls in flight. Each invocation processes up
+to 16 rows in waves of at most eight. Calls time out after 15 seconds,
+without retries. An in-flight wave can finish after the time budget.
+The engine lock still serializes statements across tenants. A final LIMIT
+alone does not bound provider calls. See the [ordered sample](help/turn-on-ai-functions.md)
+and [spike measurements](AI-PROVIDER-SPIKE.md). The engine pool does not
+charge async output arrays. Each request limits output tokens, and the
+client also bounds the response envelope to 256 KiB.
+
 ## The dollar math
 
 Dollars are cost attribution, not a price, not a bill, and not a

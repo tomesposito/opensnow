@@ -1,7 +1,7 @@
 # AI provider spike, December 28, 2026
 
 [Issue #59](https://github.com/tomesposito/opensnow/issues/59#issuecomment-8143189570)
-is paused at the spike. The approved worksheet would exhaust its 100-call
+paused at the spike. The approved worksheet would exhaust its 100-call
 budget on the fixture before it could return five rows.
 
 ## What ran
@@ -58,5 +58,6 @@ ORDER BY id
   Pool reservations were zero at every invocation sample and while the
   result was retained. The 64 MiB pool did not bound this output.
 
-The proposed budgets and position rules remain unchanged. The worksheet
-and sampling guidance need a decision before implementation resumes.
+[Tom approved the inner sample on December 28](https://github.com/tomesposito/opensnow/issues/59#issuecomment-8150283250)
+with the original budgets and position rules. A final LIMIT alone does
+not bound provider calls. The query shape does.

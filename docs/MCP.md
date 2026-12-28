@@ -37,11 +37,15 @@ The server speaks JSON-RPC 2.0. It handles `initialize`, `ping`,
 - Streamable HTTP style: `POST /mcp` on the HTTP transport, over the
   hosted control plane, with a Bearer token.
 
-The server offers 21 tools.
+The server offers 25 tools.
 
 | Tool | What it does |
 | --- | --- |
 | provision_database | Hosted: creates a tenant, its first admin, and a first token in one call, and returns the token once. Local: returns the open local database. |
+| list_ai_functions | Show the five SQL signatures, provider name, model, limits and enabled flag. |
+| get_ai_provider | Read the connection and current UTC month's recorded usage. Any scope. No key material. |
+| set_ai_provider | Set up, edit, test or switch AI on and off. Hosted management requires an admin with write scope. |
+| delete_ai_provider | Remove the connection and its credential. Hosted management requires an admin with write scope. |
 | attach_catalog | Check a shared catalog and save it. Returns namespace and table counts. Hosted calls need write scope. |
 | list_attached_catalogs | Show names, addresses, warehouses, sign-in modes, status, expiry and refresh times. Any scope. No secrets. |
 | detach_catalog | Remove the catalog named by `name`, its table names and its token. Hosted calls need write scope. |
@@ -67,6 +71,42 @@ Query results carry the metered outcome from slice 1.7: rows returned,
 vCPU-seconds, elapsed time, the cost record sequence, and the cost in
 dollars at the internal rate in docs/COST-MODEL.md. That rate is our
 internal cost, not a customer price.
+
+### Connect AI functions
+
+Start with `list_ai_functions`. The provider and model are null until an
+admin connects one. For a model running on the opensnow machine, pass
+a form like this to `set_ai_provider`, substituting the installed model.
+
+```json
+{"name":"Support","base_url":"http://localhost:11434/v1","model":"ticket-summary","monthly_token_cap":500000,"test_only":true}
+```
+
+The test sends one word and asks for one token. It saves nothing.
+Omit `test_only` to save. Add `credential` for a provider that requires a
+bearer key. A blank key keeps the saved key when editing. To change the
+endpoint, supply a new key or delete and reconnect without one. Send
+`{"enabled":true}` to enable the connection or false to disable it. Set
+`monthly_token_cap` to null to remove the cap. Local mode has one admin
+and needs no opensnow account.
+
+Review [what leaves and the five-row sample](help/turn-on-ai-functions.md).
+A final LIMIT alone does not bound provider calls. Filter, sort and limit
+inside a subquery and call AI in the outer SELECT. Use AI expressions in
+SELECT and WHERE. For grouping, sorting, joins and aggregates, compute
+the AI column in a subquery first. No nested AI calls or AI inside
+UPDATE, DELETE or MERGE. These rules also apply at pgwire Parse.
+At Execute the connection and current cap are checked again.
+
+The fixed system instructions for the four shaped functions follow.
+The text input is the user message. The second argument, where present,
+follows the last space in the instruction. `ai_complete` sends only the
+prompt as a user message and requests up to 1,024 output tokens.
+
+- `ai_summarize` (512 tokens) uses “Summarize the text briefly. Return only the summary.”
+- `ai_sentiment` (16 tokens) uses “Rate the sentiment of the text from -1 (negative) to 1 (positive). Return only one number.”
+- `ai_classify` (16 tokens) uses “Classify the text. Return exactly one of these comma-separated categories: ” followed by the category list.
+- `ai_extract` (512 tokens) uses “Answer the following question using only the text. Return only the answer. Question: ” followed by the question.
 
 ### Read a shared catalog
 
@@ -144,6 +184,13 @@ Routes:
   metered outcome. The `definitions` field holds the exact definition
   snapshots used by the worksheet. A failed execution returns its own
   `cost_record` or null when rejected before admission.
+- `GET /api/ai-provider` returns `provider` (null until saved), `month` and
+  `functions`. Use `POST /api/ai-provider` to save the connection form,
+  `POST /api/ai-provider/test` to test the form without saving, and
+  `POST /api/ai-provider/delete` to remove it. POST requires an admin
+  with write scope. Use HTTPS for remote providers. The credential is
+  write-only in the API and stored in its own database column. Protect
+  the database files and backups as secrets.
 - `GET /api/tables`, `GET /api/cost-records`, and
   `GET /api/cost-summary`, all with a Bearer token.
 - `POST /mcp` with the JSON-RPC body. A Bearer token is required for
