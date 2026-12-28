@@ -53,7 +53,15 @@ const GROUPS: &[(&str, &[Guide])] = &[
             source: include_str!("../../../../docs/help/connect-shared-data.md"),
         }],
     ),
-    ("Read usage and costs", &[]),
+    (
+        "Read usage and costs",
+        &[Guide {
+            slug: "read-usage-and-costs",
+            title: "See what your queries cost",
+            summary: "Read the cost of one query, every run in History, and the workspace total.",
+            source: include_str!("../../../../docs/help/read-usage-and-costs.md"),
+        }],
+    ),
 ];
 const NOTES: &str = include_str!("../../../../docs/help/release-notes.md");
 
@@ -83,7 +91,9 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "shared/05-worksheet.png",
     "ai/03-connect.png",
     "ai/04-enable.png",
-    "ai/05-worksheet.png"
+    "ai/05-worksheet.png",
+    "usage/01-worksheet-cost.png",
+    "usage/02-history.png"
 );
 
 fn wants_markdown(headers: &[(String, String)]) -> bool {

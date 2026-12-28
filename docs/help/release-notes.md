@@ -5,6 +5,7 @@
 ### New
 
 - [Sign in and run your first query](get-started.md). A short guide for anyone who just got access: what to ask your admin for, how to sign in with a password or a token, what an empty workspace means, and how to run a first query and read its cost.
+- [See what your queries cost](read-usage-and-costs.md). Read the cost of the query you just ran, see every run and the workspace total in History, and learn what the dollar number means.
 - [Turn on AI functions with your own provider](turn-on-ai-functions.md). Admins can connect a provider or a local model server. Summarize text, score sentiment, pick a label or ask a question from SQL. Check History for each query’s calls and reported tokens.
 
 ### Fixed
