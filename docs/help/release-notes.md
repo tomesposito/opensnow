@@ -8,6 +8,7 @@
 - [See what your queries cost](read-usage-and-costs.md). Read the cost of the query you just ran, see every run and the workspace total in History, and learn what the dollar number means.
 - [Turn on AI functions with your own provider](turn-on-ai-functions.md). Admins can connect a provider or a local model server. Summarize text, score sentiment, pick a label or ask a question from SQL. Check History for each query’s calls and reported tokens.
 - [Your account and workspace settings](accounts-and-settings.md). How you get an account, how to sign in and out, what your admin controls, what to do when you are locked out or your workspace reaches its limit, and why there is no bill to pay inside the product.
+- [Build a dashboard from your worksheets](build-a-dashboard.md). Pin saved worksheets to one page, refresh every tile at once or one at a time, set the tile order, and see what each refresh cost.
 
 ### Fixed
 
