@@ -264,6 +264,7 @@ async fn ai_guards_preempt_planning_and_prepared_execution() -> TestResult {
         ("SELECT 1 GROUP BY ai_complete('a')","GROUP BY"),
         ("SELECT ai_complete('a') AS label GROUP BY label","GROUP BY"),
         ("SELECT ai_complete('a') GROUP BY 1","GROUP BY"),
+        ("SELECT ai_complete('a') GROUP BY ((1))","GROUP BY"),
         ("SELECT ai_complete('a') GROUP BY ALL","GROUP BY"),
         ("SELECT 1 HAVING ai_sentiment('a') > 0","HAVING"),
         ("SELECT ai_complete('a') ORDER BY ai_complete('a')","ORDER BY"),
@@ -294,5 +295,34 @@ async fn ai_guards_preempt_planning_and_prepared_execution() -> TestResult {
         .execute("SELECT MAX(summary) FROM (SELECT ai_summarize('a') AS summary) s")
         .await?;
     assert_eq!(valid.ai_usage.unwrap().calls, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ai_local_monthly_cap_survives_reopen_and_counts_writes() -> TestResult {
+    use opensnow_control::ai::Action;
+    let temp = tempfile::tempdir()?;
+    let provider = Provider::start().await;
+    let mut form = provider.form();
+    form["enabled"] = json!(true);
+    form["monthly_token_cap"] = json!(8);
+    let db = LocalDb::open(temp.path(), None).await?;
+    db.ai_provider(Action::Save(&form)).await?;
+    db.execute("CREATE TABLE answers (body VARCHAR)").await?;
+    let run = db
+        .execute("INSERT INTO answers SELECT ai_complete('hello')")
+        .await?;
+    assert_eq!(run.ai_usage.unwrap().calls, 1);
+    drop(db);
+    let db = LocalDb::open(temp.path(), None).await?;
+    assert_eq!(db.ai_provider(Action::Get).await?["month"]["tokens"], 8);
+    assert!(db
+        .execute(ONE)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("monthly AI token cap"));
+    assert_eq!(provider.count(), 1);
+    assert!(db.cost_records().await?.is_empty());
     Ok(())
 }

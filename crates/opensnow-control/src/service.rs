@@ -282,7 +282,7 @@ impl ControlPlane {
         let mut state = self.engine.lock().await;
         self.sync_cost_records(&tenant.id, &mut state).await?;
         let runtime = state.ai.entry(tenant.id.clone()).or_default();
-        self.ai_store(&tenant.id).manage(action, &p.user_id, runtime, &HashMap::new()).await
+        self.ai_store(&tenant.id).manage(action, &p.user_id, runtime).await
     }
 
     fn attach_store(&self, id: &str) -> AttachStore {
@@ -563,7 +563,7 @@ impl ControlPlane {
             // failed sync. Keep admission, execution and drain serialized.
             self.sync_cost_records(&tenant.id, &mut state).await?;
             let runtime = state.ai.entry(tenant.id.clone()).or_default();
-            Some(self.ai_store(&tenant.id).admit(runtime, &HashMap::new()).await?)
+            Some(self.ai_store(&tenant.id).admit(runtime).await?)
         } else { None };
         let names = self.attach_names(principal).await?;
         let (rewritten, access, shared) = guard_sql_with_attaches(&principal.namespace, &expanded, &names)?;
@@ -606,9 +606,9 @@ impl ControlPlane {
         }
         // Flush on both paths. The original engine error wins on failure.
         let synced = self.sync_cost_records(&principal.tenant_id, &mut state).await;
-        let status = match &usage {
-            Some(receipt) => self.ai_store(&tenant.id).record_status(receipt).await,
-            None => Ok(()),
+        let status = match (&usage, receipt.as_ref()) {
+            (Some(ai), Some(cost)) => self.ai_store(&tenant.id).record_outcome(ai, cost.started_at_unix_ms).await,
+            _ => Ok(()),
         };
         if !shared.is_empty() && matches!(result, Err(ref e) if !matches!(e, opensnow_engine::EngineError::CostCapExceeded)) {
             state.shares.get(&tenant.id).ok_or(ControlError::NotFound)?.check_access(&shared).await?;

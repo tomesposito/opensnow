@@ -50,6 +50,8 @@ are estimated. The optional monthly cap checks recorded input plus output
 tokens for the tenant in the UTC calendar month at admission. A statement
 can cross the cap. A subsequent AI statement is refused without a record.
 Local query history and its usage map live in memory for the open database.
+The local connection also keeps its current month and aggregate counts in
+SQLite so reopening the database does not reset the cap.
 
 At most eight AI expressions may occur per statement. The functions share
 100 calls and 60 seconds of provider time across partitions. Time measures

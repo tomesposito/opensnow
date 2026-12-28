@@ -1,7 +1,6 @@
-use super::{provider, AiRuntime, AiStore, AiUsage, Config, ControlError, Result, FUNCTIONS};
+use super::{provider, AiRuntime, AiStore, Config, ControlError, Result, FUNCTIONS};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 pub enum Action<'a> {
     Get,
@@ -103,7 +102,6 @@ impl AiStore {
         action: Action<'_>,
         user: &str,
         runtime: &AiRuntime,
-        local: &HashMap<u64, (u64, AiUsage)>,
     ) -> Result<Value> {
         let mut config = self.load().await?;
         match action {
@@ -136,6 +134,6 @@ impl AiStore {
                 "last_error":c.last_error, "last_error_at":c.last_error_at
             })
         });
-        Ok(json!({"provider":provider, "month":self.month(local).await?, "functions":FUNCTIONS}))
+        Ok(json!({"provider":provider, "month":self.month().await?, "functions":FUNCTIONS}))
     }
 }

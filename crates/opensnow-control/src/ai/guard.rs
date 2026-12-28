@@ -70,8 +70,21 @@ impl Visitor for Guard {
         let mut ordinals = HashSet::new();
         if let GroupByExpr::Expressions(keys, _) = &select.group_by {
             for key in keys {
-                if let Ok(pos) = key.to_string().parse::<usize>() {
-                    ordinals.insert(pos);
+                let mut number = key;
+                while let Expr::Nested(inner)
+                | Expr::UnaryOp {
+                    op: sqlparser::ast::UnaryOperator::Plus,
+                    expr: inner,
+                } = number
+                {
+                    number = inner;
+                }
+                if let Expr::Value(value) = number {
+                    if let sqlparser::ast::Value::Number(digits, _) = &value.value {
+                        if let Ok(pos) = digits.parse::<usize>() {
+                            ordinals.insert(pos);
+                        }
+                    }
                 }
                 let _ = visit_expressions(key, |expr| {
                     if let Expr::Identifier(ident) = expr {
@@ -81,7 +94,16 @@ impl Visitor for Guard {
                 });
             }
         }
+        let mut wildcard = false;
         for (i, item) in select.projection.iter().enumerate() {
+            // A wildcard before this item has unknown width at Parse.
+            wildcard |= matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            );
+            if wildcard && ordinals.iter().any(|pos| *pos > i) {
+                continue;
+            }
             if matches!(select.group_by, GroupByExpr::All(_)) || ordinals.contains(&(i + 1)) {
                 continue;
             }

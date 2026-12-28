@@ -23,7 +23,7 @@ struct LocalEngine {
     service: EngineService,
     shares: Registry,
     ai: Arc<AiRuntime>,
-    ai_usage: std::collections::HashMap<u64, (u64, opensnow_control::ai::AiUsage)>,
+    ai_usage: std::collections::HashMap<u64, opensnow_control::ai::AiUsage>,
     refs: std::collections::HashMap<u64, Vec<MetricRef>>,
 }
 
@@ -70,6 +70,8 @@ impl LocalDb {
                 credential TEXT NOT NULL, monthly_token_cap INTEGER CHECK (monthly_token_cap > 0),
                 enabled BOOLEAN NOT NULL DEFAULT false,
                 last_error TEXT, last_error_at TEXT,
+                usage_month TEXT, month_tokens INTEGER NOT NULL DEFAULT 0,
+                month_calls INTEGER NOT NULL DEFAULT 0, month_statements INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );
@@ -108,7 +110,7 @@ impl LocalDb {
         let (expanded, definitions) = resolve_metrics(sql, self.list_definitions()).await?;
         let mut state = self.engine.lock().await;
         let ai = if ai::check_sql(&expanded)? {
-            Some(AiStore::Local(self.metadata.clone()).admit(&state.ai, &state.ai_usage).await?)
+            Some(AiStore::Local(self.metadata.clone()).admit(&state.ai).await?)
         } else { None };
         let (rewritten, _, shared) = guard_sql_with_attaches(LOCAL_NAMESPACE, &expanded, &state.shares.names().await?)?;
         let engine = &state.service;
@@ -128,16 +130,13 @@ impl LocalDb {
             receipt = Some(engine.record_cap_refusal(LOCAL_TENANT, &rewritten)?);
         }
         let usage = ai.and_then(ai::Statement::finish);
-        if let (Some(record), Some(ai)) = (&receipt, &usage) {
-            state.ai_usage.insert(record.seq, (record.started_at_unix_ms, ai.usage.clone()));
-        }
+        let status = if let (Some(record), Some(ai)) = (&receipt, &usage) {
+            state.ai_usage.insert(record.seq, ai.usage.clone());
+            AiStore::Local(self.metadata.clone()).record_outcome(ai, record.started_at_unix_ms).await
+        } else { Ok(()) };
         if let Some(record) = receipt.filter(|_| !definitions.is_empty()) {
             state.refs.insert(record.seq, definitions.iter().map(Definition::reference).collect());
         }
-        let status = match &usage {
-            Some(receipt) => AiStore::Local(self.metadata.clone()).record_status(receipt).await,
-            None => Ok(()),
-        };
         if !shared.is_empty() && matches!(result, Err(ref e) if !matches!(e, opensnow_engine::EngineError::CostCapExceeded)) {
             state.shares.check_access(&shared).await?;
         }
@@ -152,7 +151,7 @@ impl LocalDb {
 
     pub async fn ai_provider(&self, action: ai::Action<'_>) -> Result<serde_json::Value, BoxError> {
         let state = self.engine.lock().await;
-        Ok(AiStore::Local(self.metadata.clone()).manage(action, "", &state.ai, &state.ai_usage).await?)
+        Ok(AiStore::Local(self.metadata.clone()).manage(action, "", &state.ai).await?)
     }
 
     pub async fn catalogs(&self, action: Action) -> Result<serde_json::Value, BoxError> {
@@ -191,7 +190,7 @@ impl LocalDb {
     pub async fn cost_records(&self) -> Result<Vec<CostRecord>, BoxError> {
         let engine = self.engine.lock().await;
         Ok(engine.service.cost_records(LOCAL_TENANT)?.into_iter().map(|record| CostRecord {
-            ai_usage: engine.ai_usage.get(&record.seq).map(|(_,u)| u.clone()),
+            ai_usage: engine.ai_usage.get(&record.seq).cloned(),
             metric_refs: engine.refs.get(&record.seq).cloned().unwrap_or_default(), record,
         }).collect())
     }
