@@ -62,6 +62,15 @@ const GROUPS: &[(&str, &[Guide])] = &[
             source: include_str!("../../../../docs/help/read-usage-and-costs.md"),
         }],
     ),
+    (
+        "Accounts and settings",
+        &[Guide {
+            slug: "accounts-and-settings",
+            title: "Your account and workspace settings",
+            summary: "How you get an account, how to sign in and out, and who to ask when something stops.",
+            source: include_str!("../../../../docs/help/accounts-and-settings.md"),
+        }],
+    ),
 ];
 const NOTES: &str = include_str!("../../../../docs/help/release-notes.md");
 
@@ -93,7 +102,9 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "ai/04-enable.png",
     "ai/05-worksheet.png",
     "usage/01-worksheet-cost.png",
-    "usage/02-history.png"
+    "usage/02-history.png",
+    "account/01-sign-in.png",
+    "account/02-cost-cap.png"
 );
 
 fn wants_markdown(headers: &[(String, String)]) -> bool {
@@ -293,7 +304,11 @@ mod tests {
         let ai = html("/help/turn-on-ai-functions").await;
         assert_eq!(ai.matches("src=\"images/ai/").count(), 3);
         assert!(ai.contains("ORDER BY id LIMIT 5"));
-        let pages = guide + &shared + &ai + &start;
+        let account = html("/help/accounts-and-settings").await;
+        assert!(account.contains("<h1>Your account and workspace settings</h1>"));
+        assert!(account.contains("Last updated December 28, 2026"));
+        assert_eq!(account.matches("src=\"images/account/").count(), 2);
+        let pages = guide + &shared + &ai + &start + &account;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
