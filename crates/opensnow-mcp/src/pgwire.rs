@@ -219,6 +219,16 @@ struct Session {
 }
 
 impl Session {
+    /// The principal was authenticated once at startup; re-check it before
+    /// serving anything it authorized, so a revoked or expired token stops
+    /// working on this connection too (issue #41). This also covers results
+    /// already fetched into a portal, which Execute would otherwise serve
+    /// from the cache without running anything.
+    async fn revalidate(&mut self, plane: &ControlPlane) -> Result<()> {
+        self.principal = plane.revalidate_principal(&self.principal).await?;
+        Ok(())
+    }
+
     fn setting(&self, name: &str) -> Option<&str> {
         Some(match name.to_ascii_lowercase().as_str() {
             "server_version" => VERSION,
@@ -381,6 +391,7 @@ impl Session {
                         }
                     }
                     b'P' => {
+                        self.revalidate(plane).await?;
                         let portal = self.portals.get(name).ok_or_else(Error::portal)?;
                         if let Some(reply) = &portal.reply {
                             reply.fields.clone()
@@ -444,6 +455,7 @@ impl Session {
     }
 
     async fn populate(&mut self, plane: &ControlPlane, name: &str) -> Result<()> {
+        self.revalidate(plane).await?;
         let portal = self.portals.get(name).ok_or_else(Error::portal)?;
         if portal.reply.is_some() && self.transaction == b'E' {
             return Err(Error::new(

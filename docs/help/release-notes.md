@@ -6,6 +6,10 @@
 
 - [Add a chart to your results](add-a-chart.md). Turn a query result into a bar, line, area, scatter, pie, or heatmap chart: pick the fields, watch the preview, and save the chart with the worksheet so a dashboard shows it too.
 
+### Fixed
+
+- [Connect your BI tool](connect-bi-tool.md). A token that your admin revokes, or that expires, now stops working right away, even on a BI tool connection that was already open. Before, that connection kept working until it was closed.
+
 ## December 28, 2026
 
 ### New
