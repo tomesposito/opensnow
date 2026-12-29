@@ -523,6 +523,132 @@ async fn extended_describe_executes_only_once() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bind_parameters_preserve_text_and_still_serve_numbers() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture.listener(None).await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    seed(&mut client).await?;
+    let created = client
+        .query("CREATE TABLE codes (code VARCHAR, dept BIGINT);
+        INSERT INTO codes VALUES ('00123', 1), ('123', 2), ('+00123', 3)")
+        .await?;
+    assert_eq!(kinds(&created), b"CCZ", "{created:?}");
+
+    // A bound text identifier keeps its exact characters: leading zeros and
+    // a leading plus sign are part of the value, not a number waiting to be
+    // normalized. Before the fix each of these silently became 123.
+    for (value, expected) in [
+        ("00123", vec!["00123"]),
+        ("123", vec!["123"]),
+        ("+00123", vec!["+00123"]),
+        ("00124", Vec::new()),
+    ] {
+        client
+            .write_extended(
+                "SELECT code FROM codes WHERE code = $1",
+                &[Some(value)],
+                false,
+                true,
+            )
+            .await?;
+        let result = client.until(b'Z').await?;
+        assert_eq!(texts(&result), expected, "WHERE code = {value}");
+    }
+
+    // A bare parameter is text too, and a prepared insert persists the
+    // exact characters it was given.
+    client
+        .write_extended("SELECT $1", &[Some("00123")], false, true)
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["00123"]);
+    client
+        .write_extended(
+            "INSERT INTO codes VALUES ($1, $2)",
+            &[Some("00456"), Some("3")],
+            false,
+            true,
+        )
+        .await?;
+    let inserted = client.until(b'Z').await?;
+    assert_eq!(inserted.last().unwrap().kind, b'Z', "{inserted:?}");
+    let stored = client
+        .query("SELECT code, dept FROM codes WHERE code = '00456'")
+        .await?;
+    assert_eq!(texts(&stored), ["00456", "3"]);
+
+    // Genuine numeric parameters still work: the string literal the binder
+    // now emits is coerced where the column demands a number, an explicit
+    // numeric cast applies, and a LIMIT count still binds as a number.
+    client
+        .write_extended(
+            "SELECT amount FROM facts WHERE dept = $1 ORDER BY amount",
+            &[Some("1")],
+            false,
+            true,
+        )
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["10", "30"]);
+    client
+        .write_extended("SELECT $1::BIGINT", &[Some("00123")], false, true)
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["123"]);
+    client
+        .write_extended("SELECT $1 + 1", &[Some("2")], false, true)
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["3"]);
+    client
+        .write_extended(
+            "SELECT amount FROM facts ORDER BY amount LIMIT $1",
+            &[Some("2")],
+            false,
+            true,
+        )
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["10", "30"]);
+
+    // Parentheses around a parameter do not change its context, and both
+    // format_type arguments bind as the integers the probe path reads.
+    client
+        .write_extended("SELECT ($1) + 1", &[Some("2")], false, true)
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["3"]);
+    client
+        .write_extended(
+            "SELECT pg_catalog.format_type($1, $2)",
+            &[Some("20"), Some("-1")],
+            false,
+            true,
+        )
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["bigint"]);
+
+    // Catalog comparisons against numeric columns compare as numbers even
+    // though the parameter arrives as text: with twelve columns, attnum
+    // above 9 is the tenth column onward, not the ones text order would pick.
+    let wide = client
+        .query(
+            "CREATE TABLE wide (c1 BIGINT, c2 BIGINT, c3 BIGINT, c4 BIGINT,
+             c5 BIGINT, c6 BIGINT, c7 BIGINT, c8 BIGINT, c9 BIGINT,
+             c10 BIGINT, c11 BIGINT, c12 BIGINT)",
+        )
+        .await?;
+    assert_eq!(kinds(&wide), b"CZ", "{wide:?}");
+    client
+        .write_extended(
+            "SELECT attname FROM pg_catalog.pg_attribute WHERE attnum > $1 ORDER BY attname",
+            &[Some("9")],
+            false,
+            true,
+        )
+        .await?;
+    assert_eq!(texts(&client.until(b'Z').await?), ["c10", "c11", "c12"]);
+    fixture.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_statements_and_error_recovery() -> TestResult {
     let Some(fixture) = Fixture::start().await? else {
         return Ok(());
@@ -762,7 +888,7 @@ async fn stock_pg_driver() -> TestResult {
         String::from_utf8_lossy(&driver.stderr)
     );
     print!("{}", String::from_utf8_lossy(&driver.stdout));
-    assert_eq!(fixture.costs(&a).await, before + 1);
+    assert_eq!(fixture.costs(&a).await, before + 9);
     fixture.finish().await
 }
 

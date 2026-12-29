@@ -72,7 +72,15 @@ pub(super) fn split(sql: &str) -> (Vec<&str>, Result<()>) {
 
 pub(super) struct Prepared {
     query: String,
-    placeholders: Vec<(Range<usize>, usize)>,
+    // Each placeholder occurrence: its source span, its parameter index, and
+    // whether the SQL syntax at that spot proves a numeric use (see
+    // numeric_context). Every other occurrence binds as text, whatever the
+    // value looks like: the protocol carries no parameter types (Parse
+    // rejects declared types other than unspecified), so a value's
+    // characters are not evidence of its type. A text identifier such as
+    // 00123 must round trip exactly; guessing numeric from its digits
+    // silently changed it to 123 (issue #42).
+    placeholders: Vec<(Range<usize>, usize, bool)>,
     count: usize,
 }
 
@@ -89,7 +97,19 @@ impl Prepared {
         let mut offset = source_offsets(query);
         let mut count = 0;
         let mut placeholders = Vec::new();
+        // Non-whitespace tokens, for telling what surrounds a placeholder.
+        let words: Vec<&Token> = tokens
+            .iter()
+            .map(|token| &token.token)
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect();
+        let mut word_index = 0;
         for token in &tokens {
+            if matches!(token.token, Token::Whitespace(_)) {
+                continue;
+            }
+            let index = word_index;
+            word_index += 1;
             if let Token::Placeholder(name) = &token.token {
                 let number = name
                     .strip_prefix('$')
@@ -98,7 +118,8 @@ impl Prepared {
                     .ok_or_else(Error::protocol)? as usize;
                 count = count.max(number);
                 let start = offset(token.span.start);
-                placeholders.push((start..start + name.len(), number - 1));
+                let numeric_ctx = numeric_context(&words, index);
+                placeholders.push((start..start + name.len(), number - 1, numeric_ctx));
             }
         }
         if classify(query, &tokens)?.is_none() {
@@ -124,11 +145,17 @@ impl Prepared {
         }
         let mut sql = String::new();
         let mut end = 0;
-        for (span, index) in &self.placeholders {
+        for (span, index, numeric_ctx) in &self.placeholders {
             sql.push_str(&self.query[end..span.start]);
             match params[*index] {
                 None => sql.push_str("NULL"),
-                Some(value) if numeric(value) => {
+                // Only a spot whose syntax proves a numeric use gets a
+                // numeric literal, and only for a value that is one. Every
+                // other value binds as a string literal with its characters
+                // intact; the engine coerces a string literal where the
+                // statement's context demands a number, a date, or a boolean,
+                // the same way it treats a literal written in the SQL text.
+                Some(value) if *numeric_ctx && numeric(value) => {
                     // Parenthesize signed literals so a preceding minus cannot
                     // turn a negative value into a SQL comment.
                     sql.push('(');
@@ -149,6 +176,79 @@ impl Prepared {
         sql.push_str(&self.query[end..]);
         Ok(sql)
     }
+}
+
+/// True when the placeholder at `index` in the non-whitespace token stream
+/// sits where the syntax proves a numeric use, so a numeric value binds as a
+/// numeric literal there: a LIMIT or FETCH FIRST count or an OFFSET (a
+/// string literal would be rejected, not coerced), an argument of
+/// format_type (type OIDs and modifiers the local probe path reads as
+/// integers), or a direct operand of an arithmetic operator (a string
+/// literal is not coerced in arithmetic). A value that is not numeric still
+/// binds as text in every one of these spots, so a date or interval
+/// parameter next to an operator keeps its old behavior. Comparisons,
+/// casts, and INSERT values are not listed: a string literal there keeps
+/// the value's exact characters and the engine coerces it to the type the
+/// context needs.
+fn numeric_context(words: &[&Token], index: usize) -> bool {
+    let word_is = |token: Option<&&Token>, name: &str| {
+        matches!(token, Some(Token::Word(word)) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name))
+    };
+    // The tokens beside the placeholder, looking through any parentheses
+    // that only wrap it: in LIMIT ($1) the word before the parens is LIMIT,
+    // and in ($1) + 1 the operator after the parens is the plus.
+    let mut before = index;
+    while before > 0 && matches!(words[before - 1], Token::LParen) {
+        before -= 1;
+    }
+    let previous = words.get(before.wrapping_sub(1));
+    let mut after = index;
+    while after + 1 < words.len() && matches!(words[after + 1], Token::RParen) {
+        after += 1;
+    }
+    let next = words.get(after + 1);
+    if word_is(previous, "limit") || word_is(previous, "offset") {
+        return true;
+    }
+    if word_is(previous, "first") && word_is(words.get(before.wrapping_sub(2)), "fetch") {
+        return true;
+    }
+    // An argument of format_type(...), whose arguments the local probe path
+    // reads as integers: scan back to the enclosing open paren, stepping
+    // out through parens that only wrap the placeholder.
+    let mut scan = index;
+    while scan > 0 {
+        scan -= 1;
+        match words[scan] {
+            Token::RParen => {
+                let mut depth = 1;
+                while scan > 0 && depth > 0 {
+                    scan -= 1;
+                    match words[scan] {
+                        Token::RParen => depth += 1,
+                        Token::LParen => depth -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            Token::LParen => {
+                if word_is(words.get(scan.wrapping_sub(1)), "format_type") {
+                    return true;
+                }
+                if !matches!(words.get(scan.wrapping_sub(1)), Some(Token::LParen)) {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let arithmetic = |token: Option<&&Token>| {
+        matches!(
+            token,
+            Some(Token::Plus | Token::Minus | Token::Mul | Token::Div | Token::Mod | Token::DuckIntDiv)
+        )
+    };
+    arithmetic(previous) || arithmetic(next)
 }
 
 fn numeric(value: &str) -> bool {
