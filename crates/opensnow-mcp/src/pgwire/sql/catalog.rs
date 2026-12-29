@@ -344,15 +344,16 @@ impl Query {
                     let matches_table = match self.source {
                         Source::Columns => self.filters.iter().all(|filter| match filter.column {
                             index if index == schema_index => {
-                                filter.matches(Some(namespace), principal)
+                                filter.matches(Some(namespace), principal, false)
                             }
                             index if index == table_index => {
-                                filter.matches(Some(&table), principal)
+                                filter.matches(Some(&table), principal, false)
                             }
                             _ => true,
                         }),
                         _ => self.filters.iter().all(|filter| {
-                            filter.column != 3 || filter.matches(Some(&oid), principal)
+                            // Column 3 here is attrelid, a numeric OID column.
+                            filter.column != 3 || filter.matches(Some(&oid), principal, true)
                         }),
                     };
                     if !matches_table {
@@ -390,9 +391,11 @@ impl Query {
             return Err(Error::protocol());
         }
         rows.retain(|row| {
-            self.filters
-                .iter()
-                .all(|filter| filter.matches(row[filter.column].as_deref(), principal))
+            self.filters.iter().all(|filter| {
+                let numeric_column =
+                    matches!(self.source.columns()[filter.column].1, 20 | 21 | 23 | 26);
+                filter.matches(row[filter.column].as_deref(), principal, numeric_column)
+            })
         });
         rows.sort_by(|left, right| {
             for (column, asc) in &self.order {
@@ -483,7 +486,7 @@ struct Filter {
 }
 
 impl Filter {
-    fn matches(&self, actual: Option<&str>, principal: &Principal) -> bool {
+    fn matches(&self, actual: Option<&str>, principal: &Principal, numeric_column: bool) -> bool {
         let Some(actual) = actual else {
             return false;
         };
@@ -503,6 +506,22 @@ impl Filter {
             Operand::Database => &principal.tenant_name,
             Operand::Null | Operand::Parameter => return false,
         };
+        // A bound parameter now arrives as a string literal whatever its
+        // value looks like (issue #42), so a text operand against a numeric
+        // catalog column must compare as a number when both sides parse as
+        // one: attnum 10 is greater than 2, not less, as text would say.
+        if numeric_column {
+            if let (Ok(actual), Ok(expected)) =
+                (actual.parse::<i64>(), expected.parse::<i64>())
+            {
+                return match self.comparison {
+                    Comparison::Equal => actual == expected,
+                    Comparison::NotEqual => actual != expected,
+                    Comparison::Greater => actual > expected,
+                    Comparison::Like => false,
+                };
+            }
+        }
         match self.comparison {
             Comparison::Equal => actual == expected,
             Comparison::NotEqual => actual != expected,

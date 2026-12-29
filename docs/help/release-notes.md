@@ -9,6 +9,7 @@
 ### Fixed
 
 - [Connect your BI tool](connect-bi-tool.md). A token that your admin revokes, or that expires, now stops working right away, even on a BI tool connection that was already open. Before, that connection kept working until it was closed.
+- [Connect your BI tool](connect-bi-tool.md). Values your tool sends for a text column now keep their exact characters. A code like 00123 or +00123 used to lose its leading zeros and sign when a tool sent it as a query value, so a lookup could match the wrong row. Numbers still work as numbers.
 
 ## December 28, 2026
 
