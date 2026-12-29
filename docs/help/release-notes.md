@@ -1,5 +1,11 @@
 # Release notes
 
+## December 29, 2026
+
+### New
+
+- [Add a chart to your results](add-a-chart.md). Turn a query result into a bar, line, area, scatter, pie, or heatmap chart: pick the fields, watch the preview, and save the chart with the worksheet so a dashboard shows it too.
+
 ## December 28, 2026
 
 ### New

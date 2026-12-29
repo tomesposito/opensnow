@@ -60,6 +60,11 @@ const GROUPS: &[(&str, &[Guide])] = &[
             title: "Save, find, and reuse your queries in worksheets",
             summary: "Find a table, run a query, save it, and load a past run back from History.",
             source: include_str!("../../../../docs/help/work-with-worksheets.md"),
+        }, Guide {
+            slug: "add-a-chart",
+            title: "Add a chart to your results",
+            summary: "Pick a chart type and fields, preview it, and save it with the worksheet.",
+            source: include_str!("../../../../docs/help/add-a-chart.md"),
         }],
     ),
     (
@@ -142,6 +147,8 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "worksheets/01-catalog.png",
     "worksheets/02-results.png",
     "worksheets/03-saved.png",
+    "charts/01-editor.png",
+    "charts/02-chart.png",
     "dashboards/01-list.png",
     "dashboards/02-dashboard.png",
     "dashboards/03-edit.png",
@@ -370,7 +377,11 @@ mod tests {
         assert!(agent.contains("<h1>Connect your AI agent</h1>"));
         assert!(agent.contains("Last updated December 28, 2026"));
         assert_eq!(agent.matches("src=\"images/agent/").count(), 2);
-        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent;
+        let chart = html("/help/add-a-chart").await;
+        assert!(chart.contains("<h1>Add a chart to your results</h1>"));
+        assert!(chart.contains("Last updated December 29, 2026"));
+        assert_eq!(chart.matches("src=\"images/charts/").count(), 2);
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
@@ -385,6 +396,8 @@ mod tests {
         assert!(notes.contains("href=\"/help/define-a-metric\""));
         assert!(notes.contains("href=\"/help/connect-bi-tool\""));
         assert!(notes.contains("href=\"/help/connect-your-ai-agent\""));
+        assert!(notes.contains("December 29, 2026"));
+        assert!(notes.contains("href=\"/help/add-a-chart\""));
         assert!(notes.contains("href=\"/help\""));
     }
 
