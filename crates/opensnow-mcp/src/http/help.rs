@@ -45,6 +45,15 @@ const GROUPS: &[(&str, &[Guide])] = &[
         }],
     ),
     (
+        "AI agents",
+        &[Guide {
+            slug: "connect-your-ai-agent",
+            title: "Connect your AI agent",
+            summary: "Give an agent app the server address and a token, and see what it ran in History.",
+            source: include_str!("../../../../docs/help/connect-your-ai-agent.md"),
+        }],
+    ),
+    (
         "Worksheets",
         &[Guide {
             slug: "work-with-worksheets",
@@ -139,7 +148,9 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "account/01-sign-in.png",
     "account/02-cost-cap.png",
     "bi/01-catalog.png",
-    "bi/02-history.png"
+    "bi/02-history.png",
+    "agent/01-history.png",
+    "agent/02-catalog.png"
 );
 
 fn wants_markdown(headers: &[(String, String)]) -> bool {
@@ -355,7 +366,11 @@ mod tests {
         assert!(bi.contains("<h1>Connect your BI tool</h1>"));
         assert!(bi.contains("Last updated December 28, 2026"));
         assert_eq!(bi.matches("src=\"images/bi/").count(), 2);
-        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi;
+        let agent = html("/help/connect-your-ai-agent").await;
+        assert!(agent.contains("<h1>Connect your AI agent</h1>"));
+        assert!(agent.contains("Last updated December 28, 2026"));
+        assert_eq!(agent.matches("src=\"images/agent/").count(), 2);
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
@@ -369,6 +384,7 @@ mod tests {
         assert!(notes.contains("December 26, 2026"));
         assert!(notes.contains("href=\"/help/define-a-metric\""));
         assert!(notes.contains("href=\"/help/connect-bi-tool\""));
+        assert!(notes.contains("href=\"/help/connect-your-ai-agent\""));
         assert!(notes.contains("href=\"/help\""));
     }
 
