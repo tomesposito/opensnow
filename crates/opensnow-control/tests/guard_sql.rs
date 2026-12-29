@@ -163,6 +163,56 @@ fn merge_and_update_from_qualify_all_relations() {
     ] { assert!(denied(sql), "{sql}"); }
 }
 
+#[test]
+fn string_literals_survive_qualification() {
+    // Issue #31 reproduction: the old lexical qualifier treated FROM,
+    // JOIN, INTO and TABLE inside single-quoted literals as keywords
+    // and qualified the word that followed, and it copied non-ASCII
+    // bytes one char per byte, mangling multi-byte UTF-8. The AST
+    // rewrite (#22, #23) qualifies parsed relations only, so literal
+    // contents must come through qualification byte for byte.
+    let (rewritten, _) = guard_sql(NS, "SELECT 'FROM events'").unwrap();
+    assert_eq!(rewritten, "SELECT 'FROM events'");
+
+    let (rewritten, _) = guard_sql(NS, "SELECT 'JOIN customers' FROM events").unwrap();
+    assert_eq!(rewritten, format!("SELECT 'JOIN customers' FROM ice.{NS}.events"));
+
+    let (rewritten, _) = guard_sql(NS, "SELECT 'INTO TABLE stuff'").unwrap();
+    assert_eq!(rewritten, "SELECT 'INTO TABLE stuff'");
+
+    // Non-ASCII literals survive unchanged, BMP and beyond.
+    let (rewritten, _) = guard_sql(NS, "SELECT 'café'").unwrap();
+    assert_eq!(rewritten, "SELECT 'café'");
+    let (rewritten, _) = guard_sql(NS, "SELECT '日本語 🎉'").unwrap();
+    assert_eq!(rewritten, "SELECT '日本語 🎉'");
+
+    // An escaped quote does not end the literal early.
+    let (rewritten, _) = guard_sql(NS, "SELECT 'it''s FROM events'").unwrap();
+    assert_eq!(rewritten, "SELECT 'it''s FROM events'");
+
+    // Write paths carry literals too: what is stored must be what was
+    // written, and a predicate must compare against the literal as
+    // written, not a rewritten form of it.
+    let (rewritten, access) = guard_sql(NS, "INSERT INTO notes VALUES ('FROM events'), ('café')").unwrap();
+    assert_eq!(
+        rewritten,
+        format!("INSERT INTO ice.{NS}.notes VALUES ('FROM events'), ('café')")
+    );
+    assert!(matches!(access, Access::Write));
+
+    let (rewritten, _) = guard_sql(NS, "SELECT id FROM notes WHERE note = 'FROM events'").unwrap();
+    assert_eq!(
+        rewritten,
+        format!("SELECT id FROM ice.{NS}.notes WHERE note = 'FROM events'")
+    );
+
+    let (rewritten, _) = guard_sql(NS, "UPDATE notes SET note = 'JOIN customers' WHERE id = 1").unwrap();
+    assert_eq!(
+        rewritten,
+        format!("UPDATE ice.{NS}.notes SET note = 'JOIN customers' WHERE id = 1")
+    );
+}
+
 #[tokio::test]
 async fn snowflake_calls_survive_guard_and_tenant_execution() {
     use arrow::{array::BooleanArray, datatypes::DataType};

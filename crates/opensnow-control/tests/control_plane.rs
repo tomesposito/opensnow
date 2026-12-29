@@ -1,5 +1,5 @@
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
-use arrow::{array::Int64Array, record_batch::RecordBatch};
+use arrow::{array::{Int64Array, StringArray}, record_batch::RecordBatch};
 use opensnow_control::{ControlError, ControlPlane, ControlStore, CostRecordStatus, Role, TenantStatus, TokenScope};
 use opensnow_storage::CatalogConfig;
 use sqlx::ConnectOptions;
@@ -23,6 +23,12 @@ impl Fixture {
 
 fn ids(batches: &[RecordBatch]) -> BTreeSet<i64> {
     batches.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect()
+}
+
+fn texts(batches: &[RecordBatch]) -> Vec<String> {
+    batches.iter().flat_map(|b| {
+        b.column(0).as_any().downcast_ref::<StringArray>().unwrap().iter().map(|v| v.unwrap().to_string()).collect::<Vec<_>>()
+    }).collect()
 }
 
 async fn setup(label: &str) -> Result<Option<Fixture>, Box<dyn std::error::Error + Send + Sync>> {
@@ -561,5 +567,34 @@ async fn metric_receipt_survives_cap_abort_and_store_retry() -> TestResult {
         assert_eq!(stored[1].metric_refs, vec![cert.reference()]);
         assert_eq!(stored[1].status, CostRecordStatus::Completed);
     }
+    fx.teardown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn string_literals_survive_storage_round_trip() -> TestResult {
+    // Issue #31, end to end: the old lexical qualifier rewrote the
+    // contents of string literals (qualifying the word after FROM,
+    // JOIN, INTO or TABLE inside them) and mangled non-ASCII text, so
+    // stored text came back altered and literal predicates matched the
+    // wrong rows. Every literal below must store and read back exactly
+    // as written through the authenticated execute path.
+    let Some(fx) = setup("literals").await? else { return Ok(()); };
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
+    fx.plane.execute_authenticated(&a.token, "CREATE TABLE notes (id BIGINT NOT NULL, note VARCHAR NOT NULL)").await?;
+    fx.plane.execute_authenticated(&a.token,
+        "INSERT INTO notes VALUES (1, 'FROM events'), (2, 'JOIN customers'), (3, 'café'), (4, '日本語 🎉'), (5, 'it''s FROM events'), (6, 'INTO TABLE stuff')").await?;
+    let rows = fx.plane.execute_authenticated(&a.token, "SELECT note FROM notes ORDER BY id").await?;
+    assert_eq!(texts(&rows.batches), vec![
+        "FROM events", "JOIN customers", "café", "日本語 🎉", "it's FROM events", "INTO TABLE stuff",
+    ]);
+    // A predicate compares against the literal as written.
+    let hit = fx.plane.execute_authenticated(&a.token, "SELECT id FROM notes WHERE note = 'FROM events'").await?;
+    assert_eq!(ids(&hit.batches), BTreeSet::from([1]));
+    let hit = fx.plane.execute_authenticated(&a.token, "SELECT id FROM notes WHERE note = 'café'").await?;
+    assert_eq!(ids(&hit.batches), BTreeSet::from([3]));
+    // An UPDATE carrying a keyword literal stores it unchanged too.
+    fx.plane.execute_authenticated(&a.token, "UPDATE notes SET note = 'JOIN customers' WHERE id = 1").await?;
+    let rows = fx.plane.execute_authenticated(&a.token, "SELECT note FROM notes WHERE id = 1").await?;
+    assert_eq!(texts(&rows.batches), vec!["JOIN customers"]);
     fx.teardown().await
 }
