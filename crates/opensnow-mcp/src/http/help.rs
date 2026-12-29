@@ -36,6 +36,15 @@ const GROUPS: &[(&str, &[Guide])] = &[
         }],
     ),
     (
+        "Worksheets",
+        &[Guide {
+            slug: "work-with-worksheets",
+            title: "Save, find, and reuse your queries in worksheets",
+            summary: "Find a table, run a query, save it, and load a past run back from History.",
+            source: include_str!("../../../../docs/help/work-with-worksheets.md"),
+        }],
+    ),
+    (
         "Dashboards",
         &[Guide {
             slug: "build-a-dashboard",
@@ -112,6 +121,9 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "ai/05-worksheet.png",
     "usage/01-worksheet-cost.png",
     "usage/02-history.png",
+    "worksheets/01-catalog.png",
+    "worksheets/02-results.png",
+    "worksheets/03-saved.png",
     "dashboards/01-list.png",
     "dashboards/02-dashboard.png",
     "dashboards/03-edit.png",
@@ -324,7 +336,11 @@ mod tests {
         assert!(board.contains("<h1>Build a dashboard from your worksheets</h1>"));
         assert!(board.contains("Last updated December 28, 2026"));
         assert_eq!(board.matches("src=\"images/dashboards/").count(), 3);
-        let pages = guide + &shared + &ai + &start + &account + &board;
+        let sheets = html("/help/work-with-worksheets").await;
+        assert!(sheets.contains("<h1>Save, find, and reuse your queries in worksheets</h1>"));
+        assert!(sheets.contains("Last updated December 28, 2026"));
+        assert_eq!(sheets.matches("src=\"images/worksheets/").count(), 3);
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
