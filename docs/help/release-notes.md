@@ -10,6 +10,7 @@
 - [Your account and workspace settings](accounts-and-settings.md). How you get an account, how to sign in and out, what your admin controls, what to do when you are locked out or your workspace reaches its limit, and why there is no bill to pay inside the product.
 - [Build a dashboard from your worksheets](build-a-dashboard.md). Pin saved worksheets to one page, refresh every tile at once or one at a time, set the tile order, and see what each refresh cost.
 - [Save, find, and reuse your queries in worksheets](work-with-worksheets.md). Find a table in the catalog, read a result and its cost, save and reopen a worksheet, download results as a file, and load a past run back from History.
+- [Connect your BI tool](connect-bi-tool.md). Query opensnow from a BI tool or any app that connects to PostgreSQL: the four values to enter, how to find your tables, and where to see what each query cost.
 
 ### Fixed
 
