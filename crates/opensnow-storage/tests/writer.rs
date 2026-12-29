@@ -335,6 +335,48 @@ async fn merge_updates_matched_and_inserts_unmatched_in_one_snapshot() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_matched_update_preserves_columns_untouched_by_first_match() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.storage.execute(
+        "MERGE INTO ice.db.events AS e USING (SELECT 2 AS id) AS i ON e.id = i.id \
+         WHEN MATCHED AND i.id = 2 THEN UPDATE SET e.id = 10 \
+         WHEN MATCHED THEN UPDATE SET e.value = 200",
+    ).await?;
+    assert_eq!(f.live().await?, vec![
+        (1, Some(10)), (3, None), (4, Some(40)), (5, Some(50)), (10, Some(20)),
+    ]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_matched_update_applies_second_clause_when_first_is_false() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.storage.execute(
+        "MERGE INTO ice.db.events AS e USING (SELECT 2 AS id) AS i ON e.id = i.id \
+         WHEN MATCHED AND i.id = 3 THEN UPDATE SET e.id = 10 \
+         WHEN MATCHED THEN UPDATE SET e.value = 200",
+    ).await?;
+    assert_eq!(f.live().await?, vec![
+        (1, Some(10)), (2, Some(200)), (3, None), (4, Some(40)), (5, Some(50)),
+    ]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_matched_update_keeps_first_assignment_to_same_column() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.storage.execute(
+        "MERGE INTO ice.db.events AS e USING (SELECT 2 AS id) AS i ON e.id = i.id \
+         WHEN MATCHED AND i.id = 2 THEN UPDATE SET e.value = 100 \
+         WHEN MATCHED THEN UPDATE SET e.value = 200",
+    ).await?;
+    assert_eq!(f.live().await?, vec![
+        (1, Some(10)), (2, Some(100)), (3, None), (4, Some(40)), (5, Some(50)),
+    ]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merge_matched_delete_with_clause_predicates_in_order() -> Result<()> {
     let f = Fixture::new().await?;
     f.storage.execute("CREATE TABLE ice.db.incoming (id BIGINT NOT NULL, value BIGINT)").await?;

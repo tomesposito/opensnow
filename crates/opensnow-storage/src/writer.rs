@@ -608,8 +608,11 @@ impl StorageCatalog {
                         case.push_str(&format!(
                             " WHEN ({}) THEN CAST({expr} AS {})",
                             clause.predicate, sql_type(field.data_type())));
+                        continue;
                     }
                 }
+                // The first match decides the whole row, even for columns it leaves alone.
+                case.push_str(&format!(" WHEN ({}) THEN {ta}.\"{name}\"", clause.predicate));
             }
             case.push_str(&format!(" ELSE {ta}.\"{name}\" END AS \"{name}\""));
             projections.push(case);
