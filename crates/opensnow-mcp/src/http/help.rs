@@ -36,6 +36,15 @@ const GROUPS: &[(&str, &[Guide])] = &[
         }],
     ),
     (
+        "BI tools",
+        &[Guide {
+            slug: "connect-bi-tool",
+            title: "Connect your BI tool",
+            summary: "Use the PostgreSQL connection in your tool, browse the tables and check the cost.",
+            source: include_str!("../../../../docs/help/connect-bi-tool.md"),
+        }],
+    ),
+    (
         "Worksheets",
         &[Guide {
             slug: "work-with-worksheets",
@@ -128,7 +137,9 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "dashboards/02-dashboard.png",
     "dashboards/03-edit.png",
     "account/01-sign-in.png",
-    "account/02-cost-cap.png"
+    "account/02-cost-cap.png",
+    "bi/01-catalog.png",
+    "bi/02-history.png"
 );
 
 fn wants_markdown(headers: &[(String, String)]) -> bool {
@@ -340,7 +351,11 @@ mod tests {
         assert!(sheets.contains("<h1>Save, find, and reuse your queries in worksheets</h1>"));
         assert!(sheets.contains("Last updated December 28, 2026"));
         assert_eq!(sheets.matches("src=\"images/worksheets/").count(), 3);
-        let pages = guide + &shared + &ai + &start + &account + &board + &sheets;
+        let bi = html("/help/connect-bi-tool").await;
+        assert!(bi.contains("<h1>Connect your BI tool</h1>"));
+        assert!(bi.contains("Last updated December 28, 2026"));
+        assert_eq!(bi.matches("src=\"images/bi/").count(), 2);
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
@@ -353,6 +368,7 @@ mod tests {
         assert!(notes.contains("href=\"/help/check-snowflake-queries\""));
         assert!(notes.contains("December 26, 2026"));
         assert!(notes.contains("href=\"/help/define-a-metric\""));
+        assert!(notes.contains("href=\"/help/connect-bi-tool\""));
         assert!(notes.contains("href=\"/help\""));
     }
 
