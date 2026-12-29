@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(sheets.matches("src=\"images/worksheets/").count(), 3);
         let bi = html("/help/connect-bi-tool").await;
         assert!(bi.contains("<h1>Connect your BI tool</h1>"));
-        assert!(bi.contains("Last updated December 28, 2026"));
+        assert!(bi.contains("Last updated December 29, 2026"));
         assert_eq!(bi.matches("src=\"images/bi/").count(), 2);
         let agent = html("/help/connect-your-ai-agent").await;
         assert!(agent.contains("<h1>Connect your AI agent</h1>"));

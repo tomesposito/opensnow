@@ -60,6 +60,11 @@ pub struct IssuedToken { pub record: TokenRecord, pub token: String }
 pub struct Principal {
     pub tenant_id: String, pub tenant_name: String, pub namespace: String,
     pub user_id: String, pub login: String, pub role: Role, pub scopes: Vec<TokenScope>,
+    /// The token this principal was authenticated with, when it came from a
+    /// token. Password authentication has no token (`None`). Principal-based
+    /// calls revalidate this token on every use, so revocation and expiry
+    /// take effect on already-open sessions (issue #41).
+    pub token_id: Option<String>,
 }
 impl Principal { pub fn has_scope(&self, scope: TokenScope) -> bool { self.scopes.contains(&scope) } }
 

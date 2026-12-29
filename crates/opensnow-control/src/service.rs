@@ -290,6 +290,7 @@ impl ControlPlane {
     }
 
     pub async fn attach_names(&self, principal: &Principal) -> Result<Vec<String>> {
+        let principal = self.revalidate_principal(principal).await?;
         self.attach_store(&principal.tenant_id).names().await
     }
 
@@ -427,7 +428,7 @@ impl ControlPlane {
         if plaintext.is_empty() { return Err(ControlError::AuthFailed); }
         let hash = credentials::hash_token(plaintext);
         let row = sqlx::query(
-            "SELECT t.tenant_id, t.user_id, t.scopes, tn.name AS tenant_name, tn.namespace, tn.status AS tenant_status, u.login, u.role, u.status AS user_status \
+            "SELECT t.id AS token_id, t.tenant_id, t.user_id, t.scopes, tn.name AS tenant_name, tn.namespace, tn.status AS tenant_status, u.login, u.role, u.status AS user_status \
              FROM tokens t JOIN tenants tn ON tn.id = t.tenant_id JOIN users u ON u.id = t.user_id AND u.tenant_id = t.tenant_id \
              WHERE t.token_hash = $1 AND t.revoked = false AND t.expires_at > now()",
         ).bind(&hash).fetch_optional(self.store.pool()).await.map_err(|_| ControlError::AuthFailed)?;
@@ -447,7 +448,52 @@ impl ControlPlane {
             login: row.try_get("login").map_err(|_| ControlError::AuthFailed)?,
             role: Role::parse(&role_raw).ok_or(ControlError::AuthFailed)?,
             scopes,
+            token_id: Some(row.try_get("token_id").map_err(|_| ControlError::AuthFailed)?),
         })
+    }
+
+    /// Re-checks a principal that was authenticated earlier, for callers that
+    /// hold one across many statements (an open pgwire session is the main
+    /// one). A token principal fails once its token is revoked or expired,
+    /// and the returned principal carries the token's current scopes. A
+    /// password principal has no token to revoke; it fails once its tenant
+    /// or user is no longer active. Every failure is AuthFailed.
+    pub async fn revalidate_principal(&self, principal: &Principal) -> Result<Principal> {
+        let Some(token_id) = &principal.token_id else {
+            self.active_tenant(principal).await?;
+            let found = self.store.get_user_with_hash(&principal.tenant_id, &principal.login).await
+                .map_err(|_| ControlError::AuthFailed)?;
+            let (user, _) = found.ok_or(ControlError::AuthFailed)?;
+            if user.id != principal.user_id || user.status != "active" { return Err(ControlError::AuthFailed); }
+            return Ok(principal.clone());
+        };
+        let row = sqlx::query(
+            "SELECT t.tenant_id, t.user_id, t.scopes, tn.name AS tenant_name, tn.namespace, tn.status AS tenant_status, u.login, u.role, u.status AS user_status \
+             FROM tokens t JOIN tenants tn ON tn.id = t.tenant_id JOIN users u ON u.id = t.user_id AND u.tenant_id = t.tenant_id \
+             WHERE t.id = $1 AND t.revoked = false AND t.expires_at > now()",
+        ).bind(token_id).fetch_optional(self.store.pool()).await.map_err(|_| ControlError::AuthFailed)?;
+        let row = row.ok_or(ControlError::AuthFailed)?;
+        use sqlx::Row;
+        let tenant_status: String = row.try_get("tenant_status").map_err(|_| ControlError::AuthFailed)?;
+        let user_status: String = row.try_get("user_status").map_err(|_| ControlError::AuthFailed)?;
+        if tenant_status != "active" || user_status != "active" { return Err(ControlError::AuthFailed); }
+        let scopes_raw: String = row.try_get("scopes").map_err(|_| ControlError::AuthFailed)?;
+        let scopes = crate::types::scopes_from_string(&scopes_raw).ok_or(ControlError::AuthFailed)?;
+        let role_raw: String = row.try_get("role").map_err(|_| ControlError::AuthFailed)?;
+        let fresh = Principal {
+            tenant_id: row.try_get("tenant_id").map_err(|_| ControlError::AuthFailed)?,
+            tenant_name: row.try_get("tenant_name").map_err(|_| ControlError::AuthFailed)?,
+            namespace: row.try_get("namespace").map_err(|_| ControlError::AuthFailed)?,
+            user_id: row.try_get("user_id").map_err(|_| ControlError::AuthFailed)?,
+            login: row.try_get("login").map_err(|_| ControlError::AuthFailed)?,
+            role: Role::parse(&role_raw).ok_or(ControlError::AuthFailed)?,
+            scopes,
+            token_id: Some(token_id.clone()),
+        };
+        if fresh.tenant_id != principal.tenant_id || fresh.user_id != principal.user_id {
+            return Err(ControlError::AuthFailed);
+        }
+        Ok(fresh)
     }
 
     /// Password auth scoped to one tenant by tenant name. A missing login
@@ -467,6 +513,7 @@ impl ControlPlane {
             tenant_id: tenant.id.clone(), tenant_name: tenant.name.clone(), namespace: tenant.namespace.clone(),
             user_id: user.id.clone(), login: user.login.clone(), role: user.role,
             scopes: vec![TokenScope::Read],
+            token_id: None,
         })
     }
 
@@ -553,6 +600,8 @@ impl ControlPlane {
         &self, principal: &Principal, sql: &str, receipt: &mut Option<CostRecord>,
     ) -> Result<QueryResult> {
         *receipt = None;
+        let fresh = self.revalidate_principal(principal).await?;
+        let principal = &fresh;
         let tenant = self.active_tenant(principal).await?;
         let (expanded, definitions) = resolve_metrics(sql, self.store.definitions(&principal.tenant_id)).await?;
         // Serialize the guard and execution with detach. On a cold start, reject
@@ -660,6 +709,8 @@ impl ControlPlane {
     }
 
     pub async fn list_tables_for_principal(&self, principal: &Principal) -> Result<Vec<String>> {
+        let fresh = self.revalidate_principal(principal).await?;
+        let principal = &fresh;
         let tenant = self.active_tenant(principal).await?;
         self.register_engine_tenant(&tenant).await?;
         let mut names = self.native_tables_for_principal(principal).await?;
@@ -670,6 +721,8 @@ impl ControlPlane {
     }
 
     pub async fn native_tables_for_principal(&self, principal: &Principal) -> Result<Vec<String>> {
+        let fresh = self.revalidate_principal(principal).await?;
+        let principal = &fresh;
         self.active_tenant(principal).await?;
         let namespace = NamespaceIdent::new(principal.namespace.clone());
         let idents = self.storage.catalog.list_tables(&namespace).await
@@ -703,6 +756,8 @@ impl ControlPlane {
     }
 
     async fn load_for_principal(&self, principal: &Principal, table: &str) -> Result<iceberg::table::Table> {
+        let fresh = self.revalidate_principal(principal).await?;
+        let principal = &fresh;
         let tenant = self.active_tenant(principal).await?;
         if table.contains('.') {
             self.register_engine_tenant(&tenant).await?;

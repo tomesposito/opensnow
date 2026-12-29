@@ -71,8 +71,11 @@ one is priced the same way.
   your admin about other ways to bring data in.
 - If your tool offers a choice of result format, pick text. Binary
   results are not supported.
+- If your admin revokes your token, or your token expires, a
+  connection that is already open stops working right away. Ask your
+  admin for a new token and update the connection.
 
-Last updated December 28, 2026
+Last updated December 29, 2026
 
 ## Related articles
 

@@ -894,3 +894,82 @@ async fn ai_pgwire_checks_parse_then_executes_once() -> TestResult {
         .all(|r| r.ai_usage.as_ref().unwrap().calls == 1));
     fixture.finish().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_or_expired_token_fails_on_the_same_connection() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let listener = fixture.listener(None).await?;
+
+    // Revocation: the connection works, the token is revoked, and both a
+    // warehouse statement and a catalog read then fail on that connection.
+    let tenant = fixture.tenant("tenant_revoke").await?;
+    let mut client = listener.connect("tenant_revoke", &tenant.token).await?;
+    let created = client.query("CREATE TABLE t (id BIGINT NOT NULL)").await?;
+    assert_eq!(kinds(&created), b"CZ", "{created:?}");
+    fixture
+        .plane
+        .revoke_token(&tenant.tenant.id, &tenant.token_record.id)
+        .await?;
+    assert_error(&client.query("SELECT id FROM t").await?, "28000", "ERROR");
+    assert_error(
+        &client
+            .query("SELECT table_name FROM information_schema.tables")
+            .await?,
+        "28000",
+        "ERROR",
+    );
+
+    // Expiry: same shape, with the token's expiry moved into the past in the
+    // fixture database after the connection is already open.
+    let expiring = fixture.tenant("tenant_expire").await?;
+    let mut client = listener.connect("tenant_expire", &expiring.token).await?;
+    let created = client.query("CREATE TABLE t (id BIGINT NOT NULL)").await?;
+    assert_eq!(kinds(&created), b"CZ", "{created:?}");
+    let mut db = sqlx::postgres::PgConnectOptions::new()
+        .host("localhost")
+        .port(5433)
+        .username("postgres")
+        .database(&fixture.database)
+        .connect()
+        .await?;
+    sqlx::query("UPDATE tokens SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(&expiring.token_record.id)
+        .execute(&mut db)
+        .await?;
+    assert_error(&client.query("SELECT id FROM t").await?, "28000", "ERROR");
+    assert_error(
+        &client
+            .query("SELECT table_name FROM information_schema.tables")
+            .await?,
+        "28000",
+        "ERROR",
+    );
+
+    // Cached portal: Describe on the extended protocol fetches the rows
+    // while the token is valid. After revocation, Execute must not serve
+    // those cached rows, and Describe must not serve the cached fields.
+    let cached = fixture.tenant("tenant_cached_portal").await?;
+    let mut client = listener.connect("tenant_cached_portal", &cached.token).await?;
+    let created = client
+        .query("CREATE TABLE t (id BIGINT NOT NULL); INSERT INTO t VALUES (7)")
+        .await?;
+    assert_eq!(kinds(&created), b"CCZ", "{created:?}");
+    client
+        .write_extended("SELECT id FROM t", &[], false, false)
+        .await?;
+    let description = client.until(b'T').await?;
+    assert_eq!(kinds(&description), b"12T", "{description:?}");
+    fixture
+        .plane
+        .revoke_token(&cached.tenant.id, &cached.token_record.id)
+        .await?;
+    client.send(b'E', &[0; 5]).await?;
+    client.send(b'S', &[]).await?;
+    assert_error(&client.until(b'Z').await?, "28000", "ERROR");
+    client.send(b'D', b"P\0").await?;
+    client.send(b'S', &[]).await?;
+    assert_error(&client.until(b'Z').await?, "28000", "ERROR");
+    fixture.finish().await
+}
