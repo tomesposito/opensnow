@@ -29,6 +29,20 @@ try {
   assert.equal(result.rowCount, 2);
   console.log('PASS stock pg parameterized query and exact result rows');
 
+  // Unsigned results above the signed 64-bit limit are advertised as
+  // numeric (OID 1700), not bigint, so the driver's default typed
+  // decoding returns the exact value as a string (issue #44). With no
+  // custom type parser here, a bigint advertisement would decode
+  // through the int8 parser instead.
+  const unsigned = await client.query(
+    'SELECT 18446744073709551615 AS max_u64, 9223372036854775808 AS above_i64_max',
+  );
+  assert.deepEqual(unsigned.fields.map((field) => field.dataTypeID), [1700, 1700]);
+  assert.deepEqual(unsigned.rows, [
+    { max_u64: '18446744073709551615', above_i64_max: '9223372036854775808' },
+  ]);
+  console.log('PASS stock pg unsigned results decode exactly as numeric');
+
   // A parameter bound for a text comparison keeps its exact characters,
   // and a numeric-looking parameter still matches a numeric column.
   const byName = await client.query({
