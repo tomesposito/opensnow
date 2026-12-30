@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Idle [BI tool connections](connect-bi-tool.md) now close automatically. The server also limits how much data it holds for each connection while a tool reads results, leaving more room for other people to run queries.
 - Creating several workspaces at the very same moment could fail for one of them with a message saying the name was already taken, even when it was not. Workspaces created at the same moment now each get their own space, and that message now only appears when the name really is taken.
 
 ## December 29, 2026

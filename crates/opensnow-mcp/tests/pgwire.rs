@@ -2,14 +2,16 @@ use std::ffi::OsString;
 use std::io::{self, BufReader};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use opensnow_control::{ControlPlane, ControlStore, ProvisionedTenant};
-use opensnow_mcp::pgwire::{load_tls_config, serve_pg};
+use opensnow_mcp::pgwire::{load_tls_config, serve_pg_with_limits, PgLimits};
 use opensnow_storage::CatalogConfig;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use sqlx::{ConnectOptions, PgConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LOGIN: &str = "analyst";
@@ -77,11 +79,28 @@ impl Fixture {
     }
 
     async fn listener(&self, tls: Option<Arc<ServerConfig>>) -> TestResult<Listener> {
+        self.listen(tls, PgLimits::default()).await
+    }
+
+    async fn limited(&self, limits: PgLimits) -> TestResult<Listener> {
+        self.listen(None, limits).await
+    }
+
+    async fn listen(
+        &self,
+        tls: Option<Arc<ServerConfig>>,
+        limits: PgLimits,
+    ) -> TestResult<Listener> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         Ok(Listener {
             address,
-            task: tokio::spawn(serve_pg(listener, self.plane.clone(), tls)),
+            task: tokio::spawn(serve_pg_with_limits(
+                listener,
+                self.plane.clone(),
+                tls,
+                limits,
+            )),
         })
     }
 
@@ -225,6 +244,28 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
         self.until(b'Z').await
     }
 
+    async fn parse(&mut self, name: &str, sql: &str) -> TestResult {
+        let mut body = Vec::new();
+        push_string(&mut body, name);
+        push_string(&mut body, sql);
+        body.extend(0u16.to_be_bytes());
+        self.send(b'P', &body).await
+    }
+
+    async fn bind(&mut self, name: &str, statement: &str) -> TestResult {
+        let mut body = Vec::new();
+        push_string(&mut body, name);
+        push_string(&mut body, statement);
+        body.extend([0; 6]);
+        self.send(b'B', &body).await
+    }
+
+    async fn sync_limit_error(&mut self) -> TestResult {
+        self.send(b'S', &[]).await?;
+        assert_error(&self.until(b'Z').await?, "54000", "ERROR");
+        Ok(())
+    }
+
     async fn write_extended(
         &mut self,
         sql: &str,
@@ -331,6 +372,192 @@ async fn seed(client: &mut Client<TcpStream>) -> TestResult {
     assert_eq!(frames[0].body, b"CREATE TABLE\0");
     assert_eq!(frames[3].body, b"INSERT 0 3\0");
     Ok(())
+}
+
+#[tokio::test]
+async fn connection_cap_releases_slots_across_tenants() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let a = fixture.tenant("tenant_a").await?;
+    let b = fixture.tenant("tenant_b").await?;
+    let listener = fixture
+        .limited(PgLimits {
+            max_connections: 2,
+            ..Default::default()
+        })
+        .await?;
+    let mut first = listener.connect("tenant_a", &a.token).await?;
+    let _second = listener.connect("tenant_a", &a.token).await?;
+    let mut excess = TcpStream::connect(listener.address).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), excess.read(&mut [0])).await??,
+        0
+    );
+
+    first.send(b'X', &[]).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), first.0.read(&mut [0])).await??,
+        0
+    );
+    let mut other = listener.connect("tenant_b", &b.token).await?;
+    assert_eq!(
+        texts(&other.query("SELECT current_database()").await?),
+        ["tenant_b"]
+    );
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn idle_timeout_restarts_after_each_query() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture
+        .limited(PgLimits {
+            max_connections: 1,
+            idle_timeout: Duration::from_secs(1),
+            ..Default::default()
+        })
+        .await?;
+    let mut idle = listener.connect("tenant_a", &tenant.token).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), idle.0.read(&mut [0])).await??,
+        0
+    );
+
+    let mut active = listener.connect("tenant_a", &tenant.token).await?;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert_eq!(texts(&active.query("SHOW TimeZone").await?), ["UTC"]);
+    }
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn named_statement_and_portal_quotas_release_on_close() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture
+        .limited(PgLimits {
+            max_statements: 2,
+            max_portals: 2,
+            ..Default::default()
+        })
+        .await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    for name in ["", "a", "b", "", ""] {
+        client.parse(name, "SELECT 1").await?;
+        assert_eq!(client.receive().await?.kind, b'1');
+    }
+    client.parse("c", "SELECT 1").await?;
+    client.sync_limit_error().await?;
+    client.send(b'C', b"Sa\0").await?;
+    client.parse("c", "SELECT 1").await?;
+    assert_eq!(kinds(&client.until(b'1').await?), b"31");
+
+    // Keep named portals across the Sync required after an extended error.
+    client.query("BEGIN").await?;
+    for name in ["", "a", "b", "", ""] {
+        client.bind(name, "c").await?;
+        assert_eq!(client.receive().await?.kind, b'2');
+    }
+    client.bind("c", "c").await?;
+    client.sync_limit_error().await?;
+    client.send(b'C', b"Pa\0").await?;
+    client.bind("c", "c").await?;
+    assert_eq!(kinds(&client.until(b'2').await?), b"32");
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn portal_budget_tracks_suspended_results_and_releases_on_completion_and_sync() -> TestResult
+{
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let sql = "SELECT 1 UNION ALL SELECT 2 ORDER BY 1";
+    let result = fixture
+        .plane
+        .execute_authenticated(&tenant.token, sql)
+        .await?;
+    let bytes = result
+        .batches
+        .iter()
+        .map(|b| b.get_array_memory_size())
+        .sum();
+    assert!(bytes > 0);
+    let listener = fixture
+        .limited(PgLimits {
+            max_retained_bytes: bytes,
+            ..Default::default()
+        })
+        .await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    client.query("BEGIN").await?;
+    client.parse("q", sql).await?;
+    client.bind("a", "q").await?;
+    client.send(b'D', b"Pa\0").await?;
+    client.send(b'E', b"a\0\0\0\0\x01").await?;
+    let first = client.until(b's').await?;
+    assert_eq!(kinds(&first), b"12TDs");
+    assert_eq!(texts(&first), ["1"]);
+    client.bind("b", "q").await?;
+    client.send(b'D', b"Pb\0").await?;
+    client.sync_limit_error().await?;
+
+    // Leave the failed transaction via extended ROLLBACK. A simple query
+    // would clear the portals before we could resume the first one.
+    client.parse("", "ROLLBACK").await?;
+    client.bind("", "").await?;
+    client.send(b'E', &[0; 5]).await?;
+    assert_eq!(kinds(&client.until(b'C').await?), b"12C");
+    client.send(b'E', b"a\0\0\0\0\0").await?;
+    assert_eq!(texts(&client.until(b'C').await?), ["2"]);
+
+    // Completion frees space. The rejected reply must be executed again.
+    let before = fixture.costs(&tenant).await;
+    client.send(b'D', b"Pb\0").await?;
+    client.send(b'S', &[]).await?;
+    assert_eq!(kinds(&client.until(b'Z').await?), b"TZ");
+    assert_eq!(fixture.costs(&tenant).await, before + 1);
+
+    client.bind("b", "q").await?;
+    client.send(b'E', b"b\0\0\0\0\0").await?;
+    assert_eq!(texts(&client.until(b'C').await?), ["1", "2"]);
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn text_budget_applies_to_execute_and_exempts_simple_queries() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture
+        .limited(PgLimits {
+            max_retained_bytes: 3,
+            ..Default::default()
+        })
+        .await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    client.parse("", "SHOW client_encoding").await?;
+    client.bind("", "").await?;
+    client.send(b'E', &[0; 5]).await?;
+    client.sync_limit_error().await?;
+    assert_eq!(texts(&client.query("SHOW client_encoding").await?), ["UTF8"]);
+
+    client.parse("", "SHOW TimeZone").await?;
+    client.bind("", "").await?;
+    client.send(b'E', &[0; 5]).await?;
+    assert_eq!(texts(&client.until(b'C').await?), ["UTC"]);
+    client.send(b'E', &[0; 5]).await?;
+    assert_eq!(kinds(&client.until(b'C').await?), b"C");
+    fixture.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

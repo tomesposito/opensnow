@@ -741,11 +741,32 @@ impl Reply {
         }
     }
 
-    pub async fn send(&self, stream: &mut dyn Stream, start: usize, max: u32) -> Result<usize> {
-        let total = match &self.rows {
+    pub fn retained_bytes(&self) -> usize {
+        match &self.rows {
+            Rows::Text(rows) => rows.iter().flatten().flatten().map(String::len).sum(),
+            Rows::Arrow(batches) => batches.iter().map(RecordBatch::get_array_memory_size).sum(),
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        match &self.rows {
             Rows::Text(rows) => rows.len(),
             Rows::Arrow(batches) => batches.iter().map(RecordBatch::num_rows).sum(),
-        };
+        }
+    }
+
+    // Preserve fields and the command tag for later Describe or Execute
+    // without keeping consumed rows or running the statement again.
+    pub fn release_if_complete(&mut self, position: usize) -> bool {
+        if position < self.row_count() {
+            return false;
+        }
+        self.rows = Rows::Text(Vec::new());
+        true
+    }
+
+    pub async fn send(&self, stream: &mut dyn Stream, start: usize, max: u32) -> Result<usize> {
+        let total = self.row_count();
         let end = if max == 0 {
             total
         } else {

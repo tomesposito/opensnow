@@ -64,6 +64,9 @@ one is priced the same way.
 
 ## Good to know
 
+- The server closes connections left idle for 10 minutes. Reconnect
+  to keep working. If your tool reaches the server's connection limit,
+  reduce the size of its connection pool.
 - Each statement runs on its own. A BEGIN and COMMIT block does not
   make a group of statements succeed or fail together, and ROLLBACK
   cannot undo a write that already finished.
@@ -75,7 +78,7 @@ one is priced the same way.
   connection that is already open stops working right away. Ask your
   admin for a new token and update the connection.
 
-Last updated December 29, 2026
+Last updated December 30, 2026
 
 ## Related articles
 
