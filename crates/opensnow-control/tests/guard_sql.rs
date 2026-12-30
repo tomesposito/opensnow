@@ -137,6 +137,89 @@ fn cte_names_are_not_qualified_as_tables() {
 }
 
 #[test]
+fn cte_scopes_cover_nested_repeated_and_joined_references() {
+    // Issue #35 proof cases beyond the single final-query reference:
+    // the qualifier must track CTE scope through nesting, repeated
+    // references, joins, and subqueries, while real tables everywhere
+    // are still bound to the tenant namespace.
+
+    // A CTE referenced twice: both references stay unqualified.
+    let (rewritten, _) = guard_sql(
+        NS,
+        "WITH recent AS (SELECT id FROM events) SELECT id FROM recent UNION ALL SELECT id FROM recent",
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten,
+        format!(
+            "WITH recent AS (SELECT id FROM ice.{NS}.events) SELECT id FROM recent UNION ALL SELECT id FROM recent"
+        )
+    );
+
+    // A CTE joined to a real table: the CTE name is left alone and the
+    // real table is qualified.
+    let (rewritten, _) = guard_sql(
+        NS,
+        "WITH recent AS (SELECT id FROM events) SELECT recent.id FROM recent JOIN other_events ON recent.id = other_events.id",
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten,
+        format!(
+            "WITH recent AS (SELECT id FROM ice.{NS}.events) SELECT recent.id FROM recent JOIN ice.{NS}.other_events ON recent.id = other_events.id"
+        )
+    );
+
+    // A nested CTE: the inner name is in scope inside the outer
+    // definition, and the outer name is in scope in the final query.
+    let (rewritten, _) = guard_sql(
+        NS,
+        "WITH outer_cte AS (WITH inner_cte AS (SELECT id FROM events) SELECT id FROM inner_cte) SELECT id FROM outer_cte",
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten,
+        format!(
+            "WITH outer_cte AS (WITH inner_cte AS (SELECT id FROM ice.{NS}.events) SELECT id FROM inner_cte) SELECT id FROM outer_cte"
+        )
+    );
+
+    // A CTE built on an earlier CTE in the same WITH list.
+    let (rewritten, _) = guard_sql(
+        NS,
+        "WITH first_cte AS (SELECT id FROM events), second_cte AS (SELECT id FROM first_cte) SELECT id FROM second_cte",
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten,
+        format!(
+            "WITH first_cte AS (SELECT id FROM ice.{NS}.events), second_cte AS (SELECT id FROM first_cte) SELECT id FROM second_cte"
+        )
+    );
+
+    // A CTE referenced from a subquery in the final query.
+    let (rewritten, _) = guard_sql(
+        NS,
+        "WITH recent AS (SELECT id FROM events) SELECT id FROM other_events WHERE id IN (SELECT id FROM recent)",
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten,
+        format!(
+            "WITH recent AS (SELECT id FROM ice.{NS}.events) SELECT id FROM ice.{NS}.other_events WHERE id IN (SELECT id FROM recent)"
+        )
+    );
+
+    // A name that is not a CTE in scope is still treated as a table:
+    // an undefined bare name is qualified as a tenant table, and an
+    // explicit reference outside the namespace beside a CTE reference
+    // is still denied.
+    assert!(denied(
+        "WITH recent AS (SELECT id FROM events) SELECT id FROM recent JOIN ice.tdeadbeefdeadbeef.other_events ON recent.id = other_events.id"
+    ));
+}
+
+#[test]
 fn merge_and_update_from_qualify_all_relations() {
     for prefix in ["".to_string(), format!("{NS}."), format!("ice.{NS}.")] {
         let (sql, access) = guard_sql(NS, &format!(
