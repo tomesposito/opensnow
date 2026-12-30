@@ -317,6 +317,60 @@ async fn incoming(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn assert_joined_append_conflict(sql: &str, counted: bool) -> Result<()> {
+    use std::sync::{Arc, Once};
+    use arrow::datatypes::DataType;
+    use datafusion::logical_expr::{create_udf, Volatility};
+
+    let f = Fixture::new().await?;
+    let mut expected = f.live().await?;
+    let other = CatalogConfig::sqlite("writer", f._temp.path().join("catalog.db"),
+        f._temp.path().join("warehouse"))?.connect().await?;
+
+    // Only the final projection evaluates this identity function. The sole
+    // matched row's new value is already computed when the second writer runs.
+    let append = Once::new();
+    f.storage.context.register_udf(create_udf(
+        "after_value", vec![DataType::Int64], DataType::Int64, Volatility::Volatile,
+        Arc::new(move |args| {
+            append.call_once(|| tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(
+                    other.execute("INSERT INTO ice.db.events VALUES (6, 60), (7, 70)")
+                ).unwrap();
+            }));
+            Ok(args[0].clone())
+        }),
+    ));
+
+    let err = if counted {
+        f.storage.execute_counted_mutation(sql).await.unwrap_err()
+    } else {
+        f.storage.execute(sql).await.unwrap_err()
+    };
+    assert!(matches!(err.downcast_ref::<iceberg::Error>(),
+        Some(e) if e.kind() == iceberg::ErrorKind::CatalogCommitConflicts), "{err}");
+    expected.extend([(6, Some(60)), (7, Some(70))]);
+    assert_eq!(f.live().await?, expected);
+    assert_eq!(f.history().await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_conflicts_with_concurrent_append() -> Result<()> {
+    assert_joined_append_conflict(
+        "MERGE INTO ice.db.events AS e USING (SELECT 2 AS id) AS i ON e.id = i.id \
+         WHEN MATCHED THEN UPDATE SET value = after_value(e.value + 1)", false,
+    ).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_from_conflicts_with_concurrent_append() -> Result<()> {
+    assert_joined_append_conflict(
+        "UPDATE ice.db.events AS e SET value = after_value(e.value + 1) \
+         FROM (SELECT 2 AS id) AS i WHERE e.id = i.id", true,
+    ).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merge_updates_matched_and_inserts_unmatched_in_one_snapshot() -> Result<()> {
     let f = Fixture::new().await?;

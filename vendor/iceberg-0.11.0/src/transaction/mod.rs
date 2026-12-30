@@ -224,6 +224,16 @@ impl Transaction {
             self.table = refreshed.clone();
         }
 
+        self.commit_once(catalog).await
+    }
+
+    /// Commit against the original table without refreshing or retrying.
+    /// Use this when the actions depend on rows read from that exact snapshot.
+    pub async fn commit_once(&self, catalog: &dyn Catalog) -> Result<Table> {
+        if self.actions.is_empty() {
+            return Ok(self.table.clone());
+        }
+
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
         let mut existing_requirements: Vec<TableRequirement> = vec![];
