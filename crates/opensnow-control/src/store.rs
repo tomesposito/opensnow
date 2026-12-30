@@ -2,7 +2,7 @@
 //! tenant id in the query itself. Schema setup is explicit and idempotent:
 //! plain SQL, no migration framework.
 use sqlx::{PgPool, Row};
-use crate::CostRecord;
+use crate::{CostRecord, WarehouseSizing};
 use opensnow_engine::{CostRecordKind, CostRecordStatus, TenantCostSummary};
 use crate::types::{scopes_from_string, scopes_to_string, ControlError, Result, Role, TenantRecord, TenantStatus, TokenRecord, TokenScope, UserRecord, WorksheetRecord};
 
@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS tenants (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS memory_bytes BIGINT;
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS max_concurrent BIGINT;
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL REFERENCES tenants(id),
@@ -132,7 +134,16 @@ fn tenant_from_row(row: &sqlx::postgres::PgRow) -> Result<TenantRecord> {
         None => None,
         Some(v) => Some(u64::try_from(v).map_err(|_| ControlError::InvalidState("negative cost cap".into()))?),
     };
+    let sizing = match (row.try_get::<Option<i64>, _>("memory_bytes")?, row.try_get::<Option<i64>, _>("max_concurrent")?) {
+        (None, None) => None,
+        (Some(m), Some(c)) if m > 0 && c > 0 => Some(WarehouseSizing {
+            memory_bytes: usize::try_from(m).map_err(|_| ControlError::InvalidState("invalid memory".into()))?,
+            max_concurrent: usize::try_from(c).map_err(|_| ControlError::InvalidState("invalid concurrency".into()))?,
+        }),
+        _ => return Err(ControlError::InvalidState("invalid warehouse sizing".into())),
+    };
     Ok(TenantRecord {
+        sizing,
         id: row.try_get("id")?, name: row.try_get("name")?, status, cost_cap_units,
         namespace: row.try_get("namespace")?,
         created_at: row.try_get("created_at")?, updated_at: row.try_get("updated_at")?,
@@ -173,7 +184,7 @@ pub(crate) fn worksheet_from_row(row: &sqlx::postgres::PgRow) -> Result<Workshee
     })
 }
 
-const TENANT_COLS: &str = "id, name, status, cost_cap_units, namespace, created_at::text AS created_at, updated_at::text AS updated_at";
+const TENANT_COLS: &str = "id, name, status, cost_cap_units, memory_bytes, max_concurrent, namespace, created_at::text AS created_at, updated_at::text AS updated_at";
 const USER_COLS: &str = "id, tenant_id, login, role, status, created_at::text AS created_at, updated_at::text AS updated_at";
 const TOKEN_COLS: &str = "id, tenant_id, user_id, scopes, revoked, expires_at::text AS expires_at, created_at::text AS created_at, updated_at::text AS updated_at";
 
@@ -244,6 +255,15 @@ impl ControlStore {
             .bind(tenant_id).bind(status.as_str()).execute(&self.pool).await?;
         if done.rows_affected() != 1 { return Err(ControlError::NotFound); }
         Ok(())
+    }
+
+    pub async fn update_sizing(&self, tenant_id: &str, sizing: Option<WarehouseSizing>) -> Result<TenantRecord> {
+        let (memory, concurrency) = sizing_columns(sizing)?;
+        let row = sqlx::query(&format!("UPDATE tenants SET memory_bytes = $2, max_concurrent = $3,
+            updated_at = now() WHERE id = $1 AND status <> 'deleted' RETURNING {TENANT_COLS}"))
+            .bind(tenant_id).bind(memory).bind(concurrency).fetch_optional(&self.pool).await?
+            .ok_or(ControlError::NotFound)?;
+        tenant_from_row(&row)
     }
 
     pub async fn update_cost_cap(&self, tenant_id: &str, cap: Option<u64>) -> Result<()> {
@@ -421,17 +441,35 @@ fn cost_record_from_row(tenant_id: &str, row: &sqlx::postgres::PgRow) -> Result<
 }
 
 /// Inputs for the single-transaction provisioning inserts.
-pub struct NewTenant { pub id: String, pub name: String, pub cost_cap_units: Option<u64>, pub namespace: String }
+pub struct NewTenant { pub id: String, pub name: String, pub cost_cap_units: Option<u64>, pub sizing: Option<WarehouseSizing>, pub namespace: String }
 pub struct NewUser { pub id: String, pub tenant_id: String, pub login: String, pub credential_hash: String, pub role: Role }
 pub struct NewToken { pub id: String, pub tenant_id: String, pub user_id: String, pub token_hash: String, pub scopes: Vec<TokenScope>, pub ttl_seconds: i64 }
+
+fn sizing_columns(sizing: Option<WarehouseSizing>) -> Result<(Option<i64>, Option<i64>)> {
+    let Some(size) = sizing else { return Ok((None, None)); };
+    WarehouseSizing::resource_group(sizing, None).validate()
+        .map_err(|_| ControlError::InvalidInput("invalid warehouse sizing".into()))?;
+    let bigint = |n| i64::try_from(n).map_err(|_| ControlError::InvalidInput("warehouse size too large".into()));
+    Ok((Some(bigint(size.memory_bytes)?), Some(bigint(size.max_concurrent)?)))
+}
+
+#[test]
+fn sizing_validation_rejects_zero_limits() {
+    for (memory_bytes, max_concurrent) in [(0, 1), (64 << 20, 0)] {
+        let sizing = Some(WarehouseSizing { memory_bytes, max_concurrent });
+        assert!(matches!(sizing_columns(sizing), Err(ControlError::InvalidInput(_))));
+    }
+}
 
 pub async fn insert_tenant(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, t: &NewTenant) -> Result<()> {
     let cap: Option<i64> = match t.cost_cap_units {
         None => None,
         Some(v) => Some(i64::try_from(v).map_err(|_| ControlError::InvalidInput("cost cap too large".into()))?),
     };
-    sqlx::query("INSERT INTO tenants (id, name, status, cost_cap_units, namespace) VALUES ($1, $2, 'active', $3, $4)")
-        .bind(&t.id).bind(&t.name).bind(cap).bind(&t.namespace).execute(&mut **tx).await?;
+    let (memory, concurrency) = sizing_columns(t.sizing)?;
+    sqlx::query("INSERT INTO tenants (id, name, status, cost_cap_units, namespace, memory_bytes, max_concurrent)
+        VALUES ($1, $2, 'active', $3, $4, $5, $6)")
+        .bind(&t.id).bind(&t.name).bind(cap).bind(&t.namespace).bind(memory).bind(concurrency).execute(&mut **tx).await?;
     Ok(())
 }
 

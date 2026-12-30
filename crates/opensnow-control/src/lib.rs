@@ -22,5 +22,5 @@ pub use opensnow_engine::{CostRecordKind, CostRecordStatus, MeteringRates, Tenan
 pub use types::{
     ControlError, IssuedToken, Principal, ProvisionedTenant, Result, Role,
     TableColumn, TenantRecord, TenantStatus, TokenRecord, TokenScope, UserRecord,
-    WorksheetRecord,
+    WarehouseSizing, WorksheetRecord,
 };

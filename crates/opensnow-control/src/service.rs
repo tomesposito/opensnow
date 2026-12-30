@@ -11,7 +11,7 @@ use opensnow_storage::StorageCatalog;
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Query, TableFactor, VisitMut, VisitorMut};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
 use tokio::sync::Mutex;
-use crate::{credentials, TableColumn};
+use crate::{credentials, TableColumn, WarehouseSizing};
 use crate::{attach_store::AttachStore, attaches::{Action, Registry}};
 use crate::store::{self, ControlStore, NewTenant, NewToken, NewUser};
 use crate::types::{ControlError, IssuedToken, Principal, ProvisionedTenant, Result, Role, TenantRecord, TenantStatus, TokenScope, WorksheetRecord};
@@ -241,6 +241,10 @@ impl ControlPlane {
     pub fn store(&self) -> &ControlStore { &self.store }
     pub async fn is_registered(&self, tenant_id: &str) -> bool { self.engine.lock().await.service.is_registered(tenant_id) }
 
+    pub async fn resource_group(&self, tenant_id: &str) -> Result<ResourceGroup> {
+        Ok(self.engine.lock().await.service.resource_group(tenant_id)?.clone())
+    }
+
     async fn register_engine_tenant(&self, tenant: &TenantRecord) -> Result<()> {
         let mut state = self.engine.lock().await;
         self.ensure_registered(tenant, &mut state).await
@@ -250,12 +254,14 @@ impl ControlPlane {
         self.sync_cost_records(&tenant.id, state).await?;
         let engine = &mut state.service;
         if engine.is_registered(&tenant.id) { return Ok(()); }
+        // A request may have authenticated before a resize took the lock.
+        let tenant = self.store.get_tenant_by_id(&tenant.id).await?.ok_or(ControlError::NotFound)?;
+        if tenant.status != TenantStatus::Active { return Err(ControlError::AuthFailed); }
         let runtime = state.ai.entry(tenant.id.clone()).or_default();
         self.ai_store(&tenant.id).restore(runtime).await?;
         let last_seq = self.store.max_cost_seq(&tenant.id).await?;
-        engine.register_tenant_with_cost_sequence(tenant.id.clone(), ResourceGroup {
-            cost_cap_units: tenant.cost_cap_units, ..ResourceGroup::default()
-        }, last_seq)?;
+        let group = WarehouseSizing::resource_group(tenant.sizing, tenant.cost_cap_units);
+        engine.register_tenant_with_cost_sequence(tenant.id.clone(), group, last_seq)?;
         let provider = IcebergCatalogProvider::try_new(self.storage.catalog.clone()).await
             .map_err(|e| ControlError::Storage(e.into()))?;
         engine.context(&tenant.id)
@@ -324,7 +330,7 @@ impl ControlPlane {
     /// marked deleted so nothing half-provisioned can authenticate.
     pub async fn provision_tenant(
         &self, name: &str, admin_login: &str, admin_password: &str,
-        cost_cap_units: Option<u64>, token_ttl_seconds: Option<i64>,
+        cost_cap_units: Option<u64>, token_ttl_seconds: Option<i64>, sizing: Option<WarehouseSizing>,
     ) -> Result<ProvisionedTenant> {
         if name.trim().is_empty() || admin_login.trim().is_empty() || admin_password.is_empty() {
             return Err(ControlError::InvalidInput("name, login, and password are required".into()));
@@ -337,7 +343,7 @@ impl ControlPlane {
         let mut tx = self.store.pool().begin().await?;
         let tres = async {
             store::insert_tenant(&mut tx, &NewTenant {
-                id: tenant_id.clone(), name: name.to_string(), cost_cap_units, namespace: namespace.clone(),
+                id: tenant_id.clone(), name: name.to_string(), cost_cap_units, sizing, namespace: namespace.clone(),
             }).await?;
             store::insert_user(&mut tx, &NewUser {
                 id: user_id.clone(), tenant_id: tenant_id.clone(), login: admin_login.to_string(),
@@ -806,6 +812,31 @@ impl ControlPlane {
         tx.commit().await?;
         self.unregister_engine_tenant(tenant_id).await;
         self.store.get_tenant_by_id(tenant_id).await?.ok_or(ControlError::NotFound)
+    }
+
+    pub async fn update_sizing_authenticated(&self, token: &str, sizing: Option<WarehouseSizing>) -> Result<TenantRecord> {
+        let p = self.authenticate_token(token).await?;
+        if p.role != Role::Admin || !p.has_scope(TokenScope::Write) {
+            return Err(ControlError::AccessDenied("resizing requires an admin with write scope".into()));
+        }
+        self.update_sizing(&p.tenant_id, sizing).await
+    }
+
+    pub async fn update_sizing(&self, tenant_id: &str, sizing: Option<WarehouseSizing>) -> Result<TenantRecord> {
+        let group = WarehouseSizing::resource_group(sizing, None);
+        group.validate().map_err(|_| ControlError::InvalidInput("invalid warehouse sizing".into()))?;
+        let mut state = self.engine.lock().await;
+        if !state.service.is_registered(tenant_id) {
+            // Suspended and cold tenants pick up the new size at registration.
+            return self.store.update_sizing(tenant_id, sizing).await;
+        }
+        let apply = state.service.prepare_resize(tenant_id, group.memory_bytes, group.max_concurrent)?;
+        let tenant = self.store.update_sizing(tenant_id, sizing).await?;
+        apply();
+        if let Some(runtime) = state.ai.get(tenant_id) {
+            runtime.register(state.service.context(tenant_id)?);
+        }
+        Ok(tenant)
     }
 
     pub async fn update_cost_cap(&self, tenant_id: &str, cap: Option<u64>) -> Result<TenantRecord> {

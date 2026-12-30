@@ -1,5 +1,11 @@
 # Release notes
 
+## December 30, 2026
+
+### New
+
+- [Choose a workspace size](accounts-and-settings.md). Admins can now give big joins and reports more memory than the small default allows. They can also choose how many queries can run at once, at setup or later.
+
 ## December 29, 2026
 
 ### New

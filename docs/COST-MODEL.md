@@ -4,6 +4,14 @@ This is the cost model Gate 1 is judged against (slice 0.3; SOLUTION_DESIGN.md S
 
 The last section is the scorecard the Phase 1 Gate 1 run fills in.
 
+**Warehouse size.** The **$298.65 per month** scorecard and the
+**$300.78 per month** follow-up in [Gate 1](GATE1-EVALUATION.md)
+convert local runtimes measured with a **2 GiB** pool per tenant.
+The instance picks and workload estimates below assume that pool.
+They remain sizing assumptions pending full-scale validation. The
+shipped **64 MiB** default has no measured cost conversion. Tenants
+can choose 2 GiB at setup or ask an admin to resize later.
+
 ## Conventions
 
 - **Region: us-east-1** (US East, N. Virginia). It is the reference region for AWS list prices, it is where the Snowflake prices in docs/workloads/ come from, and nothing in the wedge needs a specific region yet. A customer in another region changes both sides of the comparison by roughly the same factor.

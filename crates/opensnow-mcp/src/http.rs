@@ -141,14 +141,29 @@ async fn route(server: Option<&HttpServer>, method: &str, path: &str, headers: &
     };
     match (method, path) {
         ("GET", "/health") => json_response(200, json!({"status": "ok"})),
+        ("POST", "/api/sizing") => {
+            let Some(token) = bearer(headers) else { return auth_failed(); };
+            let sizing = match crate::mcp::parse_sizing(&json_body, true) {
+                Ok(size) => size,
+                Err(e) => return error_response(&e),
+            };
+            match server.plane.update_sizing_authenticated(token, sizing).await {
+                Ok(tenant) => json_response(200, json!({"tenant_id": tenant.id, "sizing": tenant.sizing})),
+                Err(e) => error_response(&e),
+            }
+        }
         ("POST", "/api/provision") => {
+            let sizing = match crate::mcp::parse_sizing(&json_body, false) {
+                Ok(size) => size,
+                Err(e) => return error_response(&e),
+            };
             let (name, login, password) = (json_body["name"].as_str(), json_body["admin_login"].as_str(), json_body["admin_password"].as_str());
             let (Some(name), Some(login), Some(password)) = (name, login, password) else {
                 return json_response(400, json!({"error": "name, admin_login, and admin_password are required"}));
             };
             let start = std::time::Instant::now();
-            match server.plane.provision_tenant(name, login, password, json_body["cost_cap_units"].as_u64(), None).await {
-                Ok(p) => json_response(200, json!({"tenant_id": p.tenant.id, "tenant_name": p.tenant.name,
+            match server.plane.provision_tenant(name, login, password, json_body["cost_cap_units"].as_u64(), None, sizing).await {
+                Ok(p) => json_response(200, json!({"sizing": p.tenant.sizing, "tenant_id": p.tenant.id, "tenant_name": p.tenant.name,
                     "namespace": p.tenant.namespace, "token": p.token,
                     "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0})),
                 Err(e) => error_response(&e),

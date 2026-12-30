@@ -40,12 +40,29 @@ const DOCS: &[(&str, &str)] = &[
     ("SOLUTION_DESIGN.md", include_str!("../../../SOLUTION_DESIGN.md")),
 ];
 
+pub(crate) fn parse_sizing(args: &Value, required: bool)
+    -> opensnow_control::Result<Option<opensnow_control::WarehouseSizing>>
+{
+    if required && args.get("sizing").is_none() {
+        return Err(opensnow_control::ControlError::InvalidInput("sizing is required".into()));
+    }
+    serde_json::from_value(args["sizing"].clone())
+        .map_err(|e| opensnow_control::ControlError::InvalidInput(format!("invalid sizing: {e}")))
+}
+
 fn tool_defs() -> Value {
+    let sizing = json!({"type":["object","null"], "additionalProperties":false,
+        "required":["memory_bytes","max_concurrent"], "properties":{
+            "memory_bytes":{"type":"integer","minimum":1},
+            "max_concurrent":{"type":"integer","minimum":1}
+        }});
     let worksheet = json!({"type": "object", "properties": {"worksheet_id": {"type": "string"}}, "required": ["worksheet_id"]});
     let sql = json!({"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]});
     let table = json!({"type": "object", "properties": {"table": {"type": "string"}}, "required": ["table"]});
     json!([
-        {"name": "provision_database", "description": "Create a database and return its scoped token. Hosted: provisions a tenant in under 5 seconds. Local: returns the open local database.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "admin_login": {"type": "string"}, "admin_password": {"type": "string"}, "cost_cap_units": {"type": "integer"}}}},
+        {"name": "provision_database", "description": "Create a database and return its scoped token. Hosted: provisions a tenant in under 5 seconds. Local: returns the open local database.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "admin_login": {"type": "string"}, "admin_password": {"type": "string"}, "cost_cap_units": {"type": "integer"}, "sizing": sizing}}},
+        {"name":"update_sizing", "description":"Hosted admins with write scope can resize their workspace. Send null to restore defaults.",
+            "inputSchema":{"type":"object","required":["sizing"],"properties":{"sizing":sizing}}},
         {"name":"list_ai_functions","description":"Show five SQL AI functions, limits, provider, model and whether AI is enabled.","inputSchema":{"type":"object","properties":{}}},
         {"name":"get_ai_provider","description":"Read the AI connection and this month's reported usage. No credential is returned.","inputSchema":{"type":"object","properties":{}}},
         {"name":"set_ai_provider","description":"Connect or edit one OpenAI-compatible provider. Hosted requires admin and write scope. New connections start off. Blank credential keeps the saved key. test_only makes one small billable call and saves nothing.","inputSchema":{"type":"object","properties":{
@@ -145,16 +162,22 @@ impl McpServer {
                         let password = args["admin_password"].as_str().ok_or("admin_password is required")?;
                         let cap = args["cost_cap_units"].as_u64();
                         let start = Instant::now();
-                        let p = plane.provision_tenant(tenant_name, login, password, cap, None).await
+                        let p = plane.provision_tenant(tenant_name, login, password, cap, None, parse_sizing(args, false)?).await
                             .map_err(|e| -> BoxError { e.to_string().into() })?;
                         Ok(json!({
-                            "mode": "hosted", "tenant_id": p.tenant.id, "tenant_name": p.tenant.name,
+                            "mode": "hosted", "sizing": p.tenant.sizing, "tenant_id": p.tenant.id, "tenant_name": p.tenant.name,
                             "namespace": p.tenant.namespace, "token": p.token,
                             "token_scopes": ["write"], "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0,
                             "note": "the token is shown once and never stored in plaintext",
                         }))
                     }
                 }
+            }
+            "update_sizing" => {
+                let Mode::Hosted(plane) = &self.mode else { return Err("open the local database with a size".into()); };
+                let token = self.require_token(auth)?.unwrap();
+                let tenant = plane.update_sizing_authenticated(token, parse_sizing(args, true)?).await?;
+                Ok(json!({"tenant_id": tenant.id, "sizing": tenant.sizing}))
             }
             "list_ai_functions" | "get_ai_provider" | "set_ai_provider" | "delete_ai_provider" => {
                 use opensnow_control::ai::Action;

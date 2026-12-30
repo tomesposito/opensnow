@@ -72,7 +72,7 @@ impl Fixture {
     async fn tenant(&self, name: &str) -> TestResult<ProvisionedTenant> {
         Ok(self
             .plane
-            .provision_tenant(name, LOGIN, PASSWORD, None, None)
+            .provision_tenant(name, LOGIN, PASSWORD, None, None, None)
             .await?)
     }
 

@@ -108,7 +108,7 @@ async fn ui_page_sign_in_and_opaque_failures() -> TestResult {
     let (status, _) = http_json(addr, &req("GET", "/no-such-route", None, &json!({}))).await;
     assert_eq!(status, 404, "unknown routes stay 404");
 
-    let provisioned = fx.plane.provision_tenant("uico", "admin@uico.test", "s3cret-admin-pass", None, None).await?;
+    let provisioned = fx.plane.provision_tenant("uico", "admin@uico.test", "s3cret-admin-pass", None, None, None).await?;
     let write_token = provisioned.token.clone();
     let tenant_id = provisioned.tenant.id.clone();
 
@@ -178,8 +178,8 @@ async fn worksheets_and_catalog_search_are_tenant_scoped() -> TestResult {
     let Some(fx) = setup("worksheets").await? else { return Ok(()); };
     let (addr, server) = fx.serve_http().await;
 
-    let a = fx.plane.provision_tenant("aco", "admin@aco.test", "s3cret-admin-pass", None, None).await?;
-    let _b = fx.plane.provision_tenant("bco", "admin@bco.test", "s3cret-admin-pass", None, None).await?;
+    let a = fx.plane.provision_tenant("aco", "admin@aco.test", "s3cret-admin-pass", None, None, None).await?;
+    let _b = fx.plane.provision_tenant("bco", "admin@bco.test", "s3cret-admin-pass", None, None, None).await?;
     let a_signin = fx.plane.sign_in("aco", "admin@aco.test", "s3cret-admin-pass").await?;
     let b_signin = fx.plane.sign_in("bco", "admin@bco.test", "s3cret-admin-pass").await?;
     let (a_token, b_token) = (a_signin.token.clone(), b_signin.token.clone());
@@ -258,8 +258,8 @@ async fn worksheets_and_catalog_search_are_tenant_scoped() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_http_and_mcp_share_owned_worksheets_and_cost_records() -> TestResult {
     let Some(fx) = setup("analytics").await? else { return Ok(()); };
-    let tenant = fx.plane.provision_tenant("analytics", "owner", "analytics-password", None, None).await?;
-    let other = fx.plane.provision_tenant("other", "owner", "other-password", None, None).await?;
+    let tenant = fx.plane.provision_tenant("analytics", "owner", "analytics-password", None, None, None).await?;
+    let other = fx.plane.provision_tenant("other", "owner", "other-password", None, None, None).await?;
     let member = fx.plane.create_user(&tenant.tenant.id, "member", "member-password", opensnow_control::Role::Member).await?;
     let member_token = fx.plane.issue_token(&tenant.tenant.id, &member.id, vec![opensnow_control::TokenScope::Write], None).await?.token;
     let read = fx.plane.sign_in("analytics", "owner", "analytics-password").await?.token;
@@ -375,7 +375,7 @@ async fn analytics_http_and_mcp_share_owned_worksheets_and_cost_records() -> Tes
     let refreshed = dashboards["dashboards"].as_array().unwrap().iter().find(|d| d["id"] == board_id).unwrap();
     assert_eq!(refreshed["last_refresh"], refresh_all["last_refresh"]);
 
-    let capped = fx.plane.provision_tenant("capped", "owner", "capped-password", Some(0), None).await?;
+    let capped = fx.plane.provision_tenant("capped", "owner", "capped-password", Some(0), None, None).await?;
     let worksheet = fx.plane.save_worksheet(&capped.token, None, "Blocked", "SELECT 1").await?;
     let dashboard = fx.plane.save_dashboard(&capped.token, None, "Limits", &[worksheet.id.clone()]).await?;
     let (status, result) = request("POST", "/api/dashboards/refresh-tile", Some(&capped.token), json!({
@@ -404,8 +404,8 @@ async fn analytics_http_and_mcp_share_owned_worksheets_and_cost_records() -> Tes
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn definitions_http_worksheet_dashboard_cap_and_session() -> TestResult {
     let Some(fx) = setup("definitions").await? else { return Ok(()); };
-    let owner = fx.plane.provision_tenant("alpha", "tom", "admin-password", None, None).await?;
-    let other = fx.plane.provision_tenant("other", "bob", "other-password", None, None).await?;
+    let owner = fx.plane.provision_tenant("alpha", "tom", "admin-password", None, None, None).await?;
+    let other = fx.plane.provision_tenant("other", "bob", "other-password", None, None, None).await?;
     let read = fx.plane.sign_in("alpha", "tom", "admin-password").await?.token;
     let (addr, server) = fx.serve_http().await;
     let request = |method, path, token, body| {
@@ -482,11 +482,11 @@ async fn ai_admin_and_worksheet_isolation() -> TestResult {
     };
     let alpha = fx
         .plane
-        .provision_tenant("alpha", "tom", "admin-password", None, None)
+        .provision_tenant("alpha", "tom", "admin-password", None, None, None)
         .await?;
     let beta = fx
         .plane
-        .provision_tenant("beta", "bob", "admin-password", None, None)
+        .provision_tenant("beta", "bob", "admin-password", None, None, None)
         .await?;
     let read = fx
         .plane

@@ -40,6 +40,8 @@ Your admin sets these up when your workspace is created, outside the product:
 - The workspace limit on how much work queries can do. When your workspace reaches it, queries pause. See the next section.
 - Who gets a login, and who gets a token with write access.
 
+Your admin can choose your workspace size at setup or change it later. They pick how much memory your queries share and how many can run at once. If a big report keeps running out of memory, ask your admin about a larger size. A bigger workspace can run queries that return more rows, which cost more per query against your workspace limit. Changing the size keeps the same limit.
+
 Your admin can also connect an AI provider for your workspace. That has its own guide, linked below. There is nothing for you to set up.
 
 ## 5. If your workspace reaches its limit
