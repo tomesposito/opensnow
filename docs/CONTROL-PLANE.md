@@ -100,8 +100,15 @@ slice does not claim it.
 ## Isolation
 
 Each tenant gets its own catalog namespace at provisioning. The
-namespace is `t` plus the first 16 characters of the tenant id with
-dashes removed. Tables live under `ice.<namespace>.<table>`.
+namespace is `t` plus the first 16 hex characters of a SHA-256 hash of
+the full tenant id. (An earlier derivation used a prefix of the id
+itself; tenant ids are UUIDv7, whose prefix is mostly the creation
+millisecond, so tenants provisioned in the same millisecond could
+collide. Existing tenants keep the namespace stored in their row.)
+If a namespace insert still collides, provisioning retries on a fresh
+tenant id and, failing that, reports a namespace collision of its own
+rather than a duplicate tenant name. Tables live under
+`ice.<namespace>.<table>`.
 
 The authenticated execute path checks the token, the tenant status, and
 the scope before execution. Before the guard runs, the resolver replaces
