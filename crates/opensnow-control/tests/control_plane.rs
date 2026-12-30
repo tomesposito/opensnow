@@ -131,6 +131,39 @@ async fn isolation_between_tenants() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cte_queries_run_through_execute_authenticated() -> TestResult {
+    // Issue #35, end to end: a CTE reference names the query's own
+    // derived result, not a stored table. Before the AST guard, the
+    // qualifier rewrote it to a tenant table and the query failed
+    // with table-not-found on every guarded path.
+    let Some(fx) = setup("cte").await? else { return Ok(()); };
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
+    fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
+    fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1), (2), (3)").await?;
+    fx.plane.execute_authenticated(&a.token, "CREATE TABLE labels (id BIGINT NOT NULL)").await?;
+    fx.plane.execute_authenticated(&a.token, "INSERT INTO labels VALUES (2), (3), (4)").await?;
+
+    // A single CTE over a real table.
+    let rows = fx.plane.execute_authenticated(&a.token,
+        "WITH recent AS (SELECT id FROM events WHERE id > 1) SELECT id FROM recent").await?;
+    assert_eq!(ids(&rows.batches), BTreeSet::from([2, 3]));
+
+    // The same CTE referenced twice, and a CTE joined to a real table.
+    let rows = fx.plane.execute_authenticated(&a.token,
+        "WITH recent AS (SELECT id FROM events) SELECT id FROM recent UNION ALL SELECT id FROM recent").await?;
+    assert_eq!(rows.outcome.rows_returned, 6);
+    let rows = fx.plane.execute_authenticated(&a.token,
+        "WITH recent AS (SELECT id FROM events) SELECT recent.id FROM recent JOIN labels ON recent.id = labels.id").await?;
+    assert_eq!(ids(&rows.batches), BTreeSet::from([2, 3]));
+
+    // A nested CTE.
+    let rows = fx.plane.execute_authenticated(&a.token,
+        "WITH outer_cte AS (WITH inner_cte AS (SELECT id FROM events WHERE id < 3) SELECT id FROM inner_cte) SELECT id FROM outer_cte").await?;
+    assert_eq!(ids(&rows.batches), BTreeSet::from([1, 2]));
+    fx.teardown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quoted_identifiers_do_not_bypass_tenant_isolation() -> TestResult {
     // Issue #23 audit reproduction, end to end: before the fix, the
     // quoted forms below passed the guard unchanged and executed
