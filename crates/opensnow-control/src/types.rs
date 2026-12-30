@@ -95,6 +95,7 @@ pub enum ControlError {
     AccessDenied(String),
     DuplicateTenant,
     DuplicateUser,
+    NamespaceCollision,
     NotFound,
     MetricNotFound(String),
     InvalidInput(String),
@@ -111,6 +112,7 @@ impl fmt::Display for ControlError {
             Self::AccessDenied(m) => write!(f, "access denied: {m}"),
             Self::DuplicateTenant => write!(f, "tenant name already exists"),
             Self::DuplicateUser => write!(f, "user login already exists for tenant"),
+            Self::NamespaceCollision => write!(f, "tenant namespace collision; retry provisioning"),
             Self::MetricNotFound(name) => write!(f, "metric {name} not found"),
             Self::NotFound => write!(f, "not found"),
             Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
@@ -135,4 +137,16 @@ pub type Result<T> = std::result::Result<T, ControlError>;
 
 pub fn is_unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+/// Which tenants-table constraint a unique violation came from, so a
+/// namespace collision is never reported as a duplicate tenant name
+/// (issue #37). Returns None when the error is not a unique violation.
+pub fn unique_violation_constraint(e: &sqlx::Error) -> Option<Option<String>> {
+    match e {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+            Some(db.constraint().map(str::to_string))
+        }
+        _ => None,
+    }
 }

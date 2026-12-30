@@ -8,6 +8,7 @@ use crate::ai::{self, AiRuntime, AiStore};
 use crate::{CostRecord, QueryResult, Definition, definitions::resolve_metrics};
 use opensnow_engine::{EngineService, ResourceGroup, TenantCostSummary};
 use opensnow_storage::StorageCatalog;
+use sha2::{Digest, Sha256};
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Query, TableFactor, VisitMut, VisitorMut};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
 use tokio::sync::Mutex;
@@ -19,8 +20,14 @@ use crate::types::{ControlError, IssuedToken, Principal, ProvisionedTenant, Resu
 const DEFAULT_TOKEN_TTL_SECONDS: i64 = 24 * 60 * 60;
 
 pub fn namespace_for_tenant(tenant_id: &str) -> String {
-    let compact: String = tenant_id.chars().filter(|c| *c != '-').collect();
-    format!("t{}", &compact[..compact.len().min(16)])
+    // Hash the full tenant id, not a prefix of it. Tenant ids are UUIDv7,
+    // whose first 16 hex characters are the millisecond timestamp, the
+    // version nibble, and only 12 varying bits, so a prefix derivation
+    // collides for tenants provisioned in the same millisecond (issue #37).
+    // The digest covers the id's random tail as well. Existing tenants keep
+    // the namespace stored in their row; only new provisions use this.
+    let digest = Sha256::digest(tenant_id.as_bytes());
+    format!("t{}", &hex::encode(digest)[..16])
 }
 
 pub(crate) fn valid_ident(s: &str) -> bool {
@@ -335,37 +342,60 @@ impl ControlPlane {
         if name.trim().is_empty() || admin_login.trim().is_empty() || admin_password.is_empty() {
             return Err(ControlError::InvalidInput("name, login, and password are required".into()));
         }
-        let tenant_id = uuid::Uuid::now_v7().to_string();
-        let user_id = uuid::Uuid::now_v7().to_string();
-        let token_id = uuid::Uuid::now_v7().to_string();
-        let namespace = namespace_for_tenant(&tenant_id);
         let plaintext = credentials::generate_token();
-        let mut tx = self.store.pool().begin().await?;
-        let tres = async {
-            store::insert_tenant(&mut tx, &NewTenant {
-                id: tenant_id.clone(), name: name.to_string(), cost_cap_units, sizing, namespace: namespace.clone(),
-            }).await?;
-            store::insert_user(&mut tx, &NewUser {
-                id: user_id.clone(), tenant_id: tenant_id.clone(), login: admin_login.to_string(),
-                credential_hash: credentials::hash_password(admin_password), role: Role::Admin,
-            }).await?;
-            store::insert_token(&mut tx, &NewToken {
-                id: token_id.clone(), tenant_id: tenant_id.clone(), user_id: user_id.clone(),
-                token_hash: credentials::hash_token(&plaintext),
-                scopes: vec![TokenScope::Write],
-                ttl_seconds: token_ttl_seconds.unwrap_or(DEFAULT_TOKEN_TTL_SECONDS),
-            }).await
-        }.await;
-        if let Err(e) = tres {
-            let _ = tx.rollback().await;
-            // The tenant name unique constraint is the expected duplicate.
-            // A user or token clash inside a fresh tenant id cannot occur.
-            if let ControlError::Database(d) = &e {
-                if crate::types::is_unique_violation(d) { return Err(ControlError::DuplicateTenant); }
+        // A namespace collision retries on a fresh tenant id; it is not a
+        // duplicate tenant name and must never be reported as one (#37).
+        const MAX_PROVISION_ATTEMPTS: usize = 3;
+        let mut attempt = 0;
+        let (tenant_id, user_id, token_id, namespace) = loop {
+            attempt += 1;
+            let tenant_id = uuid::Uuid::now_v7().to_string();
+            let user_id = uuid::Uuid::now_v7().to_string();
+            let token_id = uuid::Uuid::now_v7().to_string();
+            let namespace = namespace_for_tenant(&tenant_id);
+            let mut tx = self.store.pool().begin().await?;
+            let tres = async {
+                store::insert_tenant(&mut tx, &NewTenant {
+                    id: tenant_id.clone(), name: name.to_string(), cost_cap_units, sizing, namespace: namespace.clone(),
+                }).await?;
+                store::insert_user(&mut tx, &NewUser {
+                    id: user_id.clone(), tenant_id: tenant_id.clone(), login: admin_login.to_string(),
+                    credential_hash: credentials::hash_password(admin_password), role: Role::Admin,
+                }).await?;
+                store::insert_token(&mut tx, &NewToken {
+                    id: token_id.clone(), tenant_id: tenant_id.clone(), user_id: user_id.clone(),
+                    token_hash: credentials::hash_token(&plaintext),
+                    scopes: vec![TokenScope::Write],
+                    ttl_seconds: token_ttl_seconds.unwrap_or(DEFAULT_TOKEN_TTL_SECONDS),
+                }).await
+            }.await;
+            if let Err(e) = tres {
+                let _ = tx.rollback().await;
+                if let ControlError::Database(d) = &e {
+                    if let Some(constraint) = crate::types::unique_violation_constraint(d) {
+                        // No constraint name to go on: settle it with a
+                        // name lookup before deciding. A tenant with this
+                        // name means the name clashed; no such tenant
+                        // means the clash was the namespace. Never guess
+                        // DuplicateTenant (#37).
+                        let name_taken = if constraint.is_none() {
+                            match self.store.get_tenant_by_name(name).await {
+                                Ok(found) => found.is_some(),
+                                Err(_) => return Err(e),
+                            }
+                        } else { false };
+                        match decide_provision_violation(constraint.as_deref(), name_taken, attempt, MAX_PROVISION_ATTEMPTS) {
+                            ProvisionViolation::RetryNamespace => continue,
+                            ProvisionViolation::Fail(error) => return Err(error),
+                            ProvisionViolation::Propagate => return Err(e),
+                        }
+                    }
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        tx.commit().await?;
+            tx.commit().await?;
+            break (tenant_id, user_id, token_id, namespace);
+        };
         let tenant = self.store.get_tenant_by_id(&tenant_id).await?
             .ok_or_else(|| ControlError::InvalidState("tenant missing after provision".into()))?;
         let admin_user = self.store.get_user_by_id(&tenant_id, &user_id).await?
@@ -877,6 +907,106 @@ impl ControlPlane {
 }
 
 pub fn token_ttl_default() -> Duration { Duration::from_secs(DEFAULT_TOKEN_TTL_SECONDS as u64) }
+}
+
+/// What provisioning does with a unique violation from its insert
+/// transaction (issue #37). The tenant name constraint is the expected
+/// duplicate. The namespace constraint retries on a fresh tenant id and
+/// reports its own error once attempts run out. Any other constraint
+/// (a user or token clash inside a fresh tenant id cannot occur in
+/// practice) propagates as the real database error rather than a false
+/// duplicate-name claim. `name_taken` is consulted only when the error
+/// carried no constraint name.
+#[derive(Debug)]
+pub(crate) enum ProvisionViolation {
+    RetryNamespace,
+    Fail(ControlError),
+    Propagate,
+}
+
+pub(crate) fn decide_provision_violation(
+    constraint: Option<&str>, name_taken: bool, attempt: usize, max_attempts: usize,
+) -> ProvisionViolation {
+    let retry_or_fail = |attempt: usize| {
+        if attempt < max_attempts { ProvisionViolation::RetryNamespace }
+        else { ProvisionViolation::Fail(ControlError::NamespaceCollision) }
+    };
+    match constraint {
+        Some("tenants_namespace_key") => retry_or_fail(attempt),
+        Some("tenants_name_key") => ProvisionViolation::Fail(ControlError::DuplicateTenant),
+        Some(_) => ProvisionViolation::Propagate,
+        None if name_taken => ProvisionViolation::Fail(ControlError::DuplicateTenant),
+        None => retry_or_fail(attempt),
+    }
+}
+
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::namespace_for_tenant;
+    use std::collections::HashSet;
+
+    #[test]
+    fn ids_differing_only_after_the_v7_prefix_get_different_namespaces() {
+        // Both ids share the first 16 compact hex characters: the same
+        // millisecond timestamp, the version nibble, and the same rand_a.
+        // They differ only in the random tail. The old prefix derivation
+        // mapped them to one namespace; the full-id hash must not (#37).
+        let a = "01941f2a-0000-7000-8000-000000000001";
+        let b = "01941f2a-0000-7000-bfff-ffffffffffff";
+        assert_ne!(namespace_for_tenant(a), namespace_for_tenant(b));
+    }
+
+    #[test]
+    fn same_millisecond_burst_gets_distinct_namespaces() {
+        // UUIDv7-shaped ids from one millisecond, varying only in the
+        // random tail, as a provisioning burst would generate.
+        let mut seen = HashSet::new();
+        for i in 0..10_000u64 {
+            let id = format!("01941f2a-0000-7000-{:04x}-{:012x}", 0x8000u64 + (i >> 12), i & 0xfff_fff);
+            assert!(seen.insert(namespace_for_tenant(&id)), "collision at {id}");
+        }
+        assert_eq!(seen.len(), 10_000);
+    }
+
+    #[test]
+    fn namespace_shape_is_unchanged() {
+        let ns = namespace_for_tenant("01941f2a-0000-7000-8000-000000000001");
+        assert_eq!(ns.len(), 17);
+        assert!(ns.starts_with('t'));
+        assert!(ns[1..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn namespace_collision_error_is_not_a_duplicate_name() {
+        let message = crate::types::ControlError::NamespaceCollision.to_string();
+        assert!(!message.contains("name already exists"), "{message}");
+    }
+
+    #[test]
+    fn provision_violation_decisions() {
+        use super::{decide_provision_violation, ProvisionViolation};
+        use crate::types::ControlError;
+        // A namespace clash retries while attempts remain, then reports
+        // its own error, never a duplicate name.
+        assert!(matches!(decide_provision_violation(Some("tenants_namespace_key"), false, 1, 3),
+            ProvisionViolation::RetryNamespace));
+        assert!(matches!(decide_provision_violation(Some("tenants_namespace_key"), false, 3, 3),
+            ProvisionViolation::Fail(ControlError::NamespaceCollision)));
+        // A name clash is a duplicate on any attempt.
+        assert!(matches!(decide_provision_violation(Some("tenants_name_key"), true, 1, 3),
+            ProvisionViolation::Fail(ControlError::DuplicateTenant)));
+        // No constraint name: the name lookup decides.
+        assert!(matches!(decide_provision_violation(None, true, 1, 3),
+            ProvisionViolation::Fail(ControlError::DuplicateTenant)));
+        assert!(matches!(decide_provision_violation(None, false, 1, 3),
+            ProvisionViolation::RetryNamespace));
+        assert!(matches!(decide_provision_violation(None, false, 3, 3),
+            ProvisionViolation::Fail(ControlError::NamespaceCollision)));
+        // Any other constraint propagates as the real error.
+        assert!(matches!(decide_provision_violation(Some("tokens_token_hash_key"), false, 1, 3),
+            ProvisionViolation::Propagate));
+    }
 }
 
 #[cfg(test)]

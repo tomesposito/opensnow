@@ -6,6 +6,10 @@
 
 - [Choose a workspace size](accounts-and-settings.md). Admins can now give big joins and reports more memory than the small default allows. They can also choose how many queries can run at once, at setup or later.
 
+### Fixed
+
+- Creating several workspaces at the very same moment could fail for one of them with a message saying the name was already taken, even when it was not. Workspaces created at the same moment now each get their own space, and that message now only appears when the name really is taken.
+
 ## December 29, 2026
 
 ### New
