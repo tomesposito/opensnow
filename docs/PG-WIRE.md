@@ -80,7 +80,9 @@ Session commands and catalog probes do not consume warehouse usage:
   equality and LIKE filters, and ordering. Nullability reflects Iceberg's
   required field flag.
 - Basic `pg_class` and `pg_namespace` join queries and
-  `pg_attribute` queries expose relation and column metadata. Relation
+  `pg_attribute` queries expose relation and column metadata.
+  Type names in `information_schema.columns` match
+  `format_type(atttypid, atttypmod)` and the result types below. Relation
   OIDs are synthetic and derived from the sorted tenant table list.
   The plain psql 16 `\dt` query is supported. Catalog ownership is
   unavailable, so its Owner column is NULL.
@@ -119,7 +121,7 @@ choice, but no client is asked to fit it into a signed 64-bit integer.
 | Date32, Date64 | date | 1082 |
 | Timestamp | timestamp without time zone | 1114 |
 | Time32, Time64 | time without time zone | 1083 |
-| Binary | bytea | 17 |
+| Binary, LargeBinary, BinaryView | bytea | 17 |
 
 ## Stock driver proof
 

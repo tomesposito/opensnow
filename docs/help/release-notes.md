@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- [BI tools](connect-bi-tool.md) now see the same column types when browsing a table and reading its results. Previously, a tool could misread the precision of a number or generate a query that failed on a binary column.
 - Very large whole numbers without a sign now reach your [BI tool](connect-bi-tool.md) exactly. Numbers bigger than about 9.2 quintillion used to arrive labeled as a smaller kind of number that cannot hold them, so some tools rejected them or read them wrong. They now arrive as an exact decimal value of any size.
 - Idle [BI tool connections](connect-bi-tool.md) now close automatically. The server also limits how much data it holds for each connection while a tool reads results, leaving more room for other people to run queries.
 - Creating several workspaces at the very same moment could fail for one of them with a message saying the name was already taken, even when it was not. Workspaces created at the same moment now each get their own space, and that message now only appears when the name really is taken.
