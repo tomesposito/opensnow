@@ -540,7 +540,7 @@ pub(crate) async fn write_sized(table: &Table, batches: Vec<RecordBatch>, target
 impl StorageCatalog {
     /// Runs a MERGE or an UPDATE with FROM through the joined mutation
     /// path: the new row set is computed with SELECTs over the catalog
-    /// and committed by replace_all as exactly one overwrite snapshot.
+    /// and committed as one overwrite against the starting snapshot.
     /// A merge or update that applies to no row creates no snapshot.
     async fn execute_joined(&self, plan: JoinedPlan) -> Result<u64> {
         let table = self.catalog.load_table(&plan.ident).await?;
@@ -570,6 +570,7 @@ impl StorageCatalog {
             plan.target_sql, plan.source_render);
         let join = format!(
             "FROM __opensnow_tgt AS {ta} LEFT JOIN __opensnow_src AS {sa} ON ({})", plan.on);
+        let removed = data_files(&table).await?.into_values();
         let target_rows = count_cell(&self.sql(
             &format!("SELECT COUNT(*) FROM {}", plan.target_sql)).await?)?;
         let joined_rows = count_cell(&self.sql(
@@ -654,7 +655,13 @@ impl StorageCatalog {
             batches.extend(self.sql(&insert_sql).await?);
         }
         let batches = coerce_to_schema(&schema, batches)?;
-        self.replace_all(&plan.ident, batches).await?;
+        let added = write(&table, normalize(&schema, batches)?).await?;
+        // A full replacement cannot be replayed on a newer snapshot. Keep the
+        // original snapshot requirement even if all removed files are still live.
+        let tx = Transaction::new(&table);
+        let tx = tx.overwrite().delete_data_files(removed).add_data_files(added).apply(tx)?;
+        tx.commit_once(self.catalog.as_ref()).await?;
+        self.refresh().await?;
         Ok((applied + insert_count) as u64)
     }
 
