@@ -671,6 +671,58 @@ async fn simple_query_matches_http_execution_and_meters_each_statement() -> Test
     fixture.finish().await
 }
 
+fn field_oids(frames: &[Frame]) -> Vec<u32> {
+    let description = frames
+        .iter()
+        .find(|reply| reply.kind == b'T')
+        .expect("row description frame");
+    let mut body = &description.body[2..];
+    let count = u16::from_be_bytes(description.body[..2].try_into().unwrap());
+    (0..count)
+        .map(|_| {
+            let end = body.iter().position(|byte| *byte == 0).unwrap();
+            body = &body[end + 1 + 6..];
+            let oid = u32::from_be_bytes(body[..4].try_into().unwrap());
+            body = &body[4 + 2 + 4 + 2..];
+            oid
+        })
+        .collect()
+}
+
+// Issue #44: a UInt64 result above i64::MAX must not be advertised as
+// bigint (OID 20), a signed type that cannot represent it. It goes out
+// as numeric (OID 1700) with the exact decimal text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsigned_results_advertise_numeric_and_round_trip_exactly() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture.listener(None).await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    let frames = client
+        .query(
+            "SELECT 18446744073709551615 AS max_u64, \
+             9223372036854775808 AS above_i64_max, \
+             CAST(42 AS BIGINT UNSIGNED) AS small_u64, \
+             CAST(9223372036854775807 AS BIGINT UNSIGNED) AS max_i64_as_u64, \
+             9223372036854775807 AS max_i64",
+        )
+        .await?;
+    assert_eq!(field_oids(&frames), [1700, 1700, 1700, 1700, 20], "{frames:?}");
+    assert_eq!(
+        texts(&frames),
+        [
+            "18446744073709551615",
+            "9223372036854775808",
+            "42",
+            "9223372036854775807",
+            "9223372036854775807"
+        ]
+    );
+    fixture.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_describe_executes_only_once() -> TestResult {
     let Some(fixture) = Fixture::start().await? else {
@@ -1115,7 +1167,7 @@ async fn stock_pg_driver() -> TestResult {
         String::from_utf8_lossy(&driver.stderr)
     );
     print!("{}", String::from_utf8_lossy(&driver.stdout));
-    assert_eq!(fixture.costs(&a).await, before + 9);
+    assert_eq!(fixture.costs(&a).await, before + 10);
     fixture.finish().await
 }
 

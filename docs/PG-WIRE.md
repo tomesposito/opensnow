@@ -100,15 +100,21 @@ issuing further warehouse queries.
 The wire endpoint returns the same Arrow display strings as HTTP execute.
 A SQL NULL uses the protocol's NULL value.
 
+An unsigned 64-bit result can exceed the largest signed 64-bit integer,
+so it is advertised as numeric rather than bigint. The wire value is the
+exact decimal text at any size; how a client surfaces it (a decimal, or
+a string as the stock `pg` driver returns for numeric) is the client's
+choice, but no client is asked to fit it into a signed 64-bit integer.
+
 | Arrow type | PostgreSQL type | OID |
 | --- | --- | ---: |
 | Boolean | boolean | 16 |
 | Int8, Int16 | smallint | 21 |
 | Int32, UInt8, UInt16 | integer | 23 |
-| Int64, UInt32, UInt64 | bigint | 20 |
+| Int64, UInt32 | bigint | 20 |
 | Float32 | real | 700 |
 | Float64 | double precision | 701 |
-| Decimal128, Decimal256 | numeric | 1700 |
+| Decimal128, Decimal256, UInt64 | numeric | 1700 |
 | Utf8, LargeUtf8, Null, other types | text | 25 |
 | Date32, Date64 | date | 1082 |
 | Timestamp | timestamp without time zone | 1114 |

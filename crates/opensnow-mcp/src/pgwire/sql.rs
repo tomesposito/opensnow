@@ -814,7 +814,12 @@ fn arrow_oid(kind: &DataType) -> u32 {
         DataType::Boolean => 16,
         DataType::Int8 | DataType::Int16 => 21,
         DataType::Int32 | DataType::UInt8 | DataType::UInt16 => 23,
-        DataType::Int64 | DataType::UInt32 | DataType::UInt64 => 20,
+        DataType::Int64 | DataType::UInt32 => 20,
+        // UInt64 can exceed i64::MAX, which bigint cannot represent.
+        // Numeric carries the exact decimal text at any u64 value, and
+        // typed clients decode it as a decimal instead of a signed
+        // 64-bit integer (issue #44).
+        DataType::UInt64 => 1700,
         DataType::Float32 => 700,
         DataType::Float64 => 701,
         DataType::Decimal128(..) | DataType::Decimal256(..) => 1700,
@@ -854,4 +859,27 @@ fn format_type(oid: u32, modifier: i32) -> Result<String> {
         return Ok(format!("{base}({modifier}) without time zone"));
     }
     Ok(name.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arrow_oid;
+    use arrow::datatypes::DataType;
+
+    // Issue #44: every advertised integer type must be able to represent
+    // the full range of its Arrow type. UInt64 exceeds i64::MAX, so it
+    // maps to numeric (1700), never to bigint (20). This test needs no
+    // database, so the mapping is covered even where the pgwire fixture
+    // tests skip.
+    #[test]
+    fn advertised_integer_types_cover_their_arrow_range() {
+        assert_eq!(arrow_oid(&DataType::Int8), 21);
+        assert_eq!(arrow_oid(&DataType::Int16), 21);
+        assert_eq!(arrow_oid(&DataType::Int32), 23);
+        assert_eq!(arrow_oid(&DataType::UInt8), 23);
+        assert_eq!(arrow_oid(&DataType::UInt16), 23);
+        assert_eq!(arrow_oid(&DataType::Int64), 20);
+        assert_eq!(arrow_oid(&DataType::UInt32), 20);
+        assert_eq!(arrow_oid(&DataType::UInt64), 1700);
+    }
 }
