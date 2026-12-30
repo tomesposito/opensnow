@@ -24,10 +24,28 @@ impl TokenScope {
 pub fn scopes_to_string(scopes: &[TokenScope]) -> String { scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",") }
 pub fn scopes_from_string(s: &str) -> Option<Vec<TokenScope>> { s.split(',').map(TokenScope::parse).collect() }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarehouseSizing {
+    pub memory_bytes: usize,
+    pub max_concurrent: usize,
+}
+
+impl WarehouseSizing {
+    pub fn resource_group(sizing: Option<Self>, cost_cap_units: Option<u64>) -> opensnow_engine::ResourceGroup {
+        let mut group = opensnow_engine::ResourceGroup { cost_cap_units, ..Default::default() };
+        if let Some(size) = sizing {
+            group.memory_bytes = size.memory_bytes;
+            group.max_concurrent = size.max_concurrent;
+        }
+        group
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TenantRecord {
     pub id: String, pub name: String, pub status: TenantStatus,
-    pub cost_cap_units: Option<u64>, pub namespace: String,
+    pub cost_cap_units: Option<u64>, pub sizing: Option<WarehouseSizing>, pub namespace: String,
     pub created_at: String, pub updated_at: String,
 }
 #[derive(Clone, Debug)]

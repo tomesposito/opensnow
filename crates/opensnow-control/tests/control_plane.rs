@@ -66,7 +66,7 @@ async fn setup(label: &str) -> Result<Option<Fixture>, Box<dyn std::error::Error
 async fn provisioning_creates_tenant_admin_and_token_under_five_seconds() -> TestResult {
     let Some(fx) = setup("prov").await? else { return Ok(()); };
     let start = Instant::now();
-    let p = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", Some(1_000_000), None).await?;
+    let p = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", Some(1_000_000), None, None).await?;
     let elapsed = start.elapsed();
     println!("provisioning elapsed: {elapsed:?}");
     assert!(elapsed.as_secs() < 5, "provisioning took {elapsed:?}");
@@ -85,7 +85,7 @@ async fn provisioning_creates_tenant_admin_and_token_under_five_seconds() -> Tes
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_token_and_password_outcomes() -> TestResult {
     let Some(fx) = setup("auth").await? else { return Ok(()); };
-    let p = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", None, None).await?;
+    let p = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", None, None, None).await?;
     assert!(fx.plane.authenticate_token(&p.token).await.is_ok());
     assert!(matches!(fx.plane.authenticate_token("osn_wrong").await, Err(ControlError::AuthFailed)));
     assert!(matches!(fx.plane.authenticate_token("").await, Err(ControlError::AuthFailed)));
@@ -110,8 +110,8 @@ async fn auth_token_and_password_outcomes() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn isolation_between_tenants() -> TestResult {
     let Some(fx) = setup("iso").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
-    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
+    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1), (2), (3)").await?;
     fx.plane.execute_authenticated(&b.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
@@ -137,7 +137,7 @@ async fn cte_queries_run_through_execute_authenticated() -> TestResult {
     // qualifier rewrote it to a tenant table and the query failed
     // with table-not-found on every guarded path.
     let Some(fx) = setup("cte").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1), (2), (3)").await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE labels (id BIGINT NOT NULL)").await?;
@@ -169,8 +169,8 @@ async fn quoted_identifiers_do_not_bypass_tenant_isolation() -> TestResult {
     // quoted forms below passed the guard unchanged and executed
     // against the shared catalog.
     let Some(fx) = setup("quote").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
-    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
+    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1), (2), (3)").await?;
     fx.plane.execute_authenticated(&b.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
@@ -200,8 +200,8 @@ async fn comma_joins_do_not_bypass_tenant_isolation() -> TestResult {
     // guard unchecked, so a cross-tenant read and an INSERT INTO ...
     // SELECT copy both succeeded against the shared catalog.
     let Some(fx) = setup("comma").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
-    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
+    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1), (2), (3)").await?;
     fx.plane.execute_authenticated(&b.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
@@ -230,8 +230,8 @@ async fn comma_joins_do_not_bypass_tenant_isolation() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn suspend_blocks_and_unsuspend_restores() -> TestResult {
     let Some(fx) = setup("susp").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
-    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
+    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (42)").await?;
     fx.plane.suspend_tenant(&a.tenant.id).await?;
@@ -247,8 +247,8 @@ async fn suspend_blocks_and_unsuspend_restores() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_removes_access_and_engine_registration() -> TestResult {
     let Some(fx) = setup("del").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
-    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
+    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&b.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.delete_tenant(&a.tenant.id).await?;
     assert!(matches!(fx.plane.authenticate_token(&a.token).await, Err(ControlError::AuthFailed)));
@@ -265,7 +265,7 @@ async fn delete_removes_access_and_engine_registration() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cost_cap_enforced_through_authenticated_path() -> TestResult {
     let Some(fx) = setup("caps").await? else { return Ok(()); };
-    let p = fx.plane.provision_tenant("capped", "admin@capped.test", "pass-capped", Some(2), None).await?;
+    let p = fx.plane.provision_tenant("capped", "admin@capped.test", "pass-capped", Some(2), None, None).await?;
     fx.plane.execute_authenticated(&p.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.execute_authenticated(&p.token, "INSERT INTO events VALUES (1), (2), (3)").await?;
     let err = fx.plane.execute_authenticated(&p.token, "SELECT id FROM events").await.unwrap_err();
@@ -276,8 +276,8 @@ async fn cost_cap_enforced_through_authenticated_path() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_tenant_name_rejected_and_original_unaffected() -> TestResult {
     let Some(fx) = setup("dup").await? else { return Ok(()); };
-    let p = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", None, None).await?;
-    let dup = fx.plane.provision_tenant("acme", "other@acme.test", "other-pass-123", None, None).await;
+    let p = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", None, None, None).await?;
+    let dup = fx.plane.provision_tenant("acme", "other@acme.test", "other-pass-123", None, None, None).await;
     assert!(matches!(dup, Err(ControlError::DuplicateTenant)));
     assert!(fx.plane.authenticate_token(&p.token).await.is_ok());
     let member = fx.plane.create_user(&p.tenant.id, "dev@acme.test", "dev-pass-123", Role::Member).await?;
@@ -292,8 +292,8 @@ async fn duplicate_tenant_name_rejected_and_original_unaffected() -> TestResult 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_records_read_back_in_dollars_per_tenant() -> TestResult {
     let Some(fx) = setup("meter").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", None, None).await?;
-    let b = fx.plane.provision_tenant("other", "admin@other.test", "s3cret-other-pass", None, None).await?;
+    let a = fx.plane.provision_tenant("acme", "admin@acme.test", "s3cret-admin-pass", None, None, None).await?;
+    let b = fx.plane.provision_tenant("other", "admin@other.test", "s3cret-other-pass", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
     fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1), (2), (3)").await?;
     let selected = fx.plane.execute_authenticated(&a.token, "SELECT id FROM events").await?;
@@ -339,7 +339,7 @@ async fn metering_records_read_back_in_dollars_per_tenant() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mutations_use_writer_snapshots_and_metering() -> TestResult {
     let Some(fx) = setup("mutations").await? else { return Ok(()); };
-    let p = fx.plane.provision_tenant("mutations", "admin@mutations.test", "s3cret-admin-pass", None, None).await?;
+    let p = fx.plane.provision_tenant("mutations", "admin@mutations.test", "s3cret-admin-pass", None, None, None).await?;
     let storage = &fx.storage;
     let namespace = p.tenant.namespace.as_str();
     for sql in [
@@ -393,7 +393,7 @@ async fn mutations_use_writer_snapshots_and_metering() -> TestResult {
     let records = fx.plane.cost_records(&p.token).await?;
     assert_eq!(records.last().unwrap().status, opensnow_engine::CostRecordStatus::Failed);
     assert_eq!(fx.plane.execute_authenticated(&p.token, "SELECT id, value FROM events ORDER BY id").await?.batches, original);
-    let other = fx.plane.provision_tenant("other", "admin@other.test", "s3cret-admin-pass", None, None).await?;
+    let other = fx.plane.provision_tenant("other", "admin@other.test", "s3cret-admin-pass", None, None, None).await?;
     for sql in [
         format!("MERGE INTO {}.events AS e USING incoming AS i ON e.id = i.id WHEN MATCHED THEN DELETE", other.tenant.namespace),
         format!("MERGE INTO events AS e USING {}.incoming AS i ON e.id = i.id WHEN MATCHED THEN DELETE", other.tenant.namespace),
@@ -408,7 +408,7 @@ async fn mutations_use_writer_snapshots_and_metering() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mutation_checks_cap_before_storage_runs() -> TestResult {
     let Some(fx) = setup("mutationcap").await? else { return Ok(()); };
-    let p = fx.plane.provision_tenant("mutationcap", "admin@cap.test", "s3cret-admin-pass", Some(0), None).await?;
+    let p = fx.plane.provision_tenant("mutationcap", "admin@cap.test", "s3cret-admin-pass", Some(0), None, None).await?;
     for sql in [
         "DELETE FROM missing WHERE id = 1",
         "UPDATE missing SET id = 1",
@@ -437,13 +437,13 @@ async fn fresh_plane(fx: &Fixture) -> Result<ControlPlane, Box<dyn std::error::E
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tenants_survive_a_hosted_restart() -> TestResult {
     let Some(fx) = setup("restart").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
-    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
+    let b = fx.plane.provision_tenant("tenant-b", "admin@b.test", "pass-b-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL, value BIGINT)").await?;
     fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1, 10), (2, 20)").await?;
     fx.plane.execute_authenticated(&b.token, "CREATE TABLE events (id BIGINT NOT NULL, value BIGINT)").await?;
     fx.plane.execute_authenticated(&b.token, "INSERT INTO events VALUES (7, 70)").await?;
-    let c = fx.plane.provision_tenant("tenant-c", "admin@c.test", "pass-c-admin", None, None).await?;
+    let c = fx.plane.provision_tenant("tenant-c", "admin@c.test", "pass-c-admin", None, None, None).await?;
     fx.plane.suspend_tenant(&c.tenant.id).await?;
     // The pre-restart cost records are durable in Postgres.
     assert_eq!(fx.plane.store().list_cost_records(&a.tenant.id).await?.len(), 2);
@@ -494,8 +494,8 @@ async fn tenants_survive_a_hosted_restart() -> TestResult {
 async fn definitions_follow_tenant_role_scope_and_version_across_restart() -> TestResult {
     let Some(fx) = setup("defs").await? else { return Ok(()); };
     let plane = &fx.plane;
-    let a = plane.provision_tenant("alpha", "tom", "admin-password", None, None).await?;
-    let b = plane.provision_tenant("bravo", "bob", "other-password", None, None).await?;
+    let a = plane.provision_tenant("alpha", "tom", "admin-password", None, None, None).await?;
+    let b = plane.provision_tenant("bravo", "bob", "other-password", None, None, None).await?;
     let member = plane.create_user(&a.tenant.id, "ana", "member-password", Role::Member).await?;
     let write = plane.issue_token(&a.tenant.id, &member.id, vec![TokenScope::Write], None).await?.token;
     let read = plane.sign_in("alpha", "tom", "admin-password").await?.token;
@@ -570,7 +570,7 @@ async fn definitions_follow_tenant_role_scope_and_version_across_restart() -> Te
 async fn metric_receipt_survives_cap_abort_and_store_retry() -> TestResult {
     let Some(fx) = setup("metricreceipt").await? else { return Ok(()); };
     let plane = &fx.plane;
-    let tenant = plane.provision_tenant("alpha", "tom", "admin-password", Some(1), None).await?;
+    let tenant = plane.provision_tenant("alpha", "tom", "admin-password", Some(1), None, None).await?;
     let token = &tenant.token;
     let text = "name: pair\nkind: metric\nmeaning: Two numbers\nsql:\n  SELECT 1 AS n UNION ALL SELECT 2 AS n";
     let draft = plane.save_definition(token, None, text).await?;
@@ -612,7 +612,7 @@ async fn string_literals_survive_storage_round_trip() -> TestResult {
     // wrong rows. Every literal below must store and read back exactly
     // as written through the authenticated execute path.
     let Some(fx) = setup("literals").await? else { return Ok(()); };
-    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None).await?;
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
     fx.plane.execute_authenticated(&a.token, "CREATE TABLE notes (id BIGINT NOT NULL, note VARCHAR NOT NULL)").await?;
     fx.plane.execute_authenticated(&a.token,
         "INSERT INTO notes VALUES (1, 'FROM events'), (2, 'JOIN customers'), (3, 'café'), (4, '日本語 🎉'), (5, 'it''s FROM events'), (6, 'INTO TABLE stuff')").await?;
@@ -629,5 +629,72 @@ async fn string_literals_survive_storage_round_trip() -> TestResult {
     fx.plane.execute_authenticated(&a.token, "UPDATE notes SET note = 'JOIN customers' WHERE id = 1").await?;
     let rows = fx.plane.execute_authenticated(&a.token, "SELECT note FROM notes WHERE id = 1").await?;
     assert_eq!(texts(&rows.batches), vec!["JOIN customers"]);
+    fx.teardown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_sizing_leaves_no_tenant() -> TestResult {
+    use opensnow_control::WarehouseSizing;
+    let Some(fx) = setup("invalidsize").await? else { return Ok(()); };
+    for (memory_bytes, max_concurrent) in [(0, 1), (1024, 0), (1024, usize::MAX)] {
+        let size = WarehouseSizing { memory_bytes, max_concurrent };
+        let result = fx.plane.provision_tenant("invalid", "admin", "password", None, None, Some(size)).await;
+        assert!(matches!(result, Err(ControlError::InvalidInput(_))));
+        assert!(fx.plane.store().get_tenant_by_name("invalid").await?.is_none());
+    }
+    fx.teardown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sizing_survives_restart_and_resize_preserves_charges() -> TestResult {
+    use opensnow_control::WarehouseSizing;
+    let Some(fx) = setup("sizing").await? else { return Ok(()); };
+    let size = WarehouseSizing { memory_bytes: 2 * 1024 * 1024 * 1024, max_concurrent: 4 };
+    let p = fx.plane.provision_tenant("sized", "admin", "password", Some(2), None, Some(size)).await?;
+    let id = &p.tenant.id;
+    let token = &p.token;
+    assert_eq!(p.tenant.sizing, Some(size));
+    let plane = fresh_plane(&fx).await?;
+    for service in [&fx.plane, &plane] {
+        assert_eq!(service.execute_authenticated(token, "SELECT 1").await?.outcome.rows_returned, 1);
+        let group = service.resource_group(id).await?;
+        assert_eq!((group.memory_bytes, group.max_concurrent), (size.memory_bytes, size.max_concurrent));
+    }
+    let smaller = WarehouseSizing { memory_bytes: 128 << 20, max_concurrent: 2 };
+    let member = plane.create_user(id, "dev", "password", Role::Member).await?;
+    let write = plane.issue_token(id, &member.id, vec![TokenScope::Write], None).await?;
+    assert!(matches!(plane.update_sizing_authenticated(&write.token, None).await, Err(ControlError::AccessDenied(_))));
+    plane.update_sizing_authenticated(token, Some(smaller)).await?;
+    let group = plane.resource_group(id).await?;
+    assert_eq!((group.memory_bytes, group.max_concurrent, group.cost_cap_units), (128 << 20, 2, Some(2)));
+    plane.execute_authenticated(token, "SELECT 2").await?;
+    assert!(matches!(plane.execute_authenticated(token, "SELECT 3").await, Err(ControlError::CostCapExceeded)));
+    let records = plane.cost_records(token).await?;
+    assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    plane.update_cost_cap(id, None).await?;
+    assert_eq!(plane.resource_group(id).await?.memory_bytes, smaller.memory_bytes);
+    plane.suspend_tenant(id).await?;
+    plane.unsuspend_tenant(id).await?;
+    assert_eq!(plane.resource_group(id).await?.max_concurrent, 2);
+    plane.update_sizing(id, None).await?;
+    let group = plane.resource_group(id).await?;
+    assert_eq!((group.memory_bytes, group.max_concurrent), (64 << 20, 1));
+    fx.teardown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_upgrade_keeps_unsized_tenants_on_defaults() -> TestResult {
+    let Some(fx) = setup("sizeupgrade").await? else { return Ok(()); };
+    let p = fx.plane.provision_tenant("legacy", "admin", "password", Some(50), None, None).await?;
+    // Recreate the pre-sizing schema in this test's private database.
+    sqlx::query("ALTER TABLE tenants DROP COLUMN memory_bytes, DROP COLUMN max_concurrent")
+        .execute(fx.plane.store().pool()).await?;
+    let plane = fresh_plane(&fx).await?;
+    plane.store().ensure_schema().await?;
+    let tenant = plane.store().get_tenant_by_id(&p.tenant.id).await?.unwrap();
+    assert_eq!(tenant.sizing, None);
+    plane.execute_authenticated(&p.token, "SELECT 1").await?;
+    let group = plane.resource_group(&tenant.id).await?;
+    assert_eq!((group.memory_bytes, group.max_concurrent, group.cost_cap_units), (64 << 20, 1, Some(50)));
     fx.teardown().await
 }

@@ -201,7 +201,7 @@ async fn ai_hosted_and_local_parity() -> TestResult {
     };
     let tenant = fx
         .plane
-        .provision_tenant("first", "admin", "password-123", None, None)
+        .provision_tenant("first", "admin", "password-123", None, None, None)
         .await?;
     let server = McpServer::hosted(fx.plane.clone());
     let actual = exercise(&server, Some(&tenant.token), &provider).await;

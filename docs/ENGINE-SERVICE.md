@@ -19,6 +19,16 @@ SQL directly through that context bypasses the service's admission and accountin
 | queue_timeout | Maximum wait for a running slot. An immediately available slot works even with zero timeout. |
 | cost_cap_units | Optional cumulative tenant cap, retained for this service lifetime. |
 
+Hosted provisioning and `LocalDb::open_with_sizing(dir, cost_cap_units, sizing)`
+accept an optional `WarehouseSizing` with `memory_bytes` and `max_concurrent`.
+Both must be positive. Omission and `LocalDb::open` use 64 MiB and one
+running query. The other defaults remain two partitions, eight waiting
+requests and a 30 second timeout. Local sizing applies for that open.
+The Gate 1 group uses 2147483648 bytes and one running query.
+A live hosted resize retains the cap and accumulated charges. Concurrency
+is an admission ceiling. The hosted and local wrappers also serialize
+execution under their engine locks.
+
 DataFusion supplies per-context configuration, memory reservations, and operator
 spill. Our layer supplies bounded admission, concurrency, timeout, cumulative
 accounting, and cost rejection. Each tenant has its own semaphores. Filling one

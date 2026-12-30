@@ -8,6 +8,10 @@ this transport.
 
 ## Local mode
 
+`LocalDb::open_with_sizing(dir, cost_cap_units, sizing)` accepts an
+optional `WarehouseSizing` for the current session. The default is
+64 MiB and one running query.
+
 `LocalDb::open(dir, cost_cap_units)` opens a database under one
 directory: a SQLite catalog file and a local warehouse. There is no
 account, no credential, and no Postgres. Reopening the directory
@@ -37,11 +41,12 @@ The server speaks JSON-RPC 2.0. It handles `initialize`, `ping`,
 - Streamable HTTP style: `POST /mcp` on the HTTP transport, over the
   hosted control plane, with a Bearer token.
 
-The server offers 25 tools.
+The server offers 26 tools.
 
 | Tool | What it does |
 | --- | --- |
-| provision_database | Hosted: creates a tenant, its first admin, and a first token in one call, and returns the token once. Local: returns the open local database. |
+| update_sizing | Hosted admin with write scope. Set the workspace size or pass `{"sizing":null}` for defaults. |
+| provision_database | Hosted: accepts optional `sizing` and creates a tenant, its first admin, and a first token in one call, and returns the token once. Local: returns the open local database. |
 | list_ai_functions | Show the five SQL signatures, provider name, model, limits and enabled flag. |
 | get_ai_provider | Read the connection and current UTC month's recorded usage. Any scope. No key material. |
 | set_ai_provider | Set up, edit, test or switch AI on and off. Hosted management requires an admin with write scope. |
@@ -176,9 +181,12 @@ binary runs it with `--http <addr>` plus the environment variables
 Routes:
 
 - `GET /health` returns `{"status": "ok"}`.
-- `POST /api/provision` with name, admin_login, admin_password, and an
-  optional cost_cap_units. Returns the tenant id, namespace, and the
+- `POST /api/provision` with name, admin_login, admin_password and
+  optional `cost_cap_units` and `sizing`. Returns the tenant id, namespace, and the
   one-time token.
+- `POST /api/sizing` with an admin write token and, for example,
+  `{"sizing":{"memory_bytes":2147483648,"max_concurrent":1}}`.
+  Use the same field when provisioning or calling `update_sizing`.
 - `POST /api/execute` with a Bearer token and `{"sql": ...}`. Returns
   result rows in the same JSON shape the MCP tools return, plus the
   metered outcome. The `definitions` field holds the exact definition

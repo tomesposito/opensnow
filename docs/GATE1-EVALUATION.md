@@ -6,6 +6,16 @@ was touched and no money was spent. "Real AWS costs" means AWS list
 prices applied to measured local runtime, as docs/COST-MODEL.md
 defines them.
 
+## Warehouse size
+
+All Gate 1 runtimes and monthly conversions below use a **2 GiB** pool
+per tenant with two partitions. The measured tenant admits one query
+at a time and the burst tenant admits 32. Hosted and local workspaces
+default to **64 MiB** and one query at a time. To match the measured
+size, pass `"sizing":{"memory_bytes":2147483648,"max_concurrent":1}`
+at provisioning. An admin can also set it later through
+`POST /api/sizing` or the `update_sizing` tool.
+
 ## Verdict
 
 **Gate 1 passes.** The measured total is **$298.65 per month** against
@@ -87,7 +97,7 @@ first. Every check passed:
 
 ## Measured runtime
 
-Medians at divisor 1000, seconds, release build, 2 partitions. Full
+Medians at divisor 1000, seconds, release build, 2 partitions, 2 GiB. Full
 per-run values are in the harness JSON the sweep saved with this run.
 
 | Stmt | Seconds | Rows | Stmt | Seconds | Rows |
@@ -113,6 +123,22 @@ seconds over 6,000,000 events). The window shapes B1 worried about
 are not slow here: the rank in W3.2 takes 0.101 seconds and the
 percentile and decile windows in W5.2 take 0.086 seconds at this
 scale.
+
+### Default-size correctness check, December 30, 2026
+
+The `default_size_scan_join_and_window` integration test ran reduced
+reporting queries on 2,048 sales rows and two products at **64 MiB**
+and one running query. All six results matched. A file creation trace
+showed no DataFusion spill files. These are single engine elapsed times
+in milliseconds from a traced debug build while the workspace compiled.
+The release medians above use different inputs and query sizes. This
+check gives no cost estimate or full-workload runtime for 64 MiB.
+
+| Query | Hosted, authenticated (ms) | Local (ms) |
+| --- | ---: | ---: |
+| Filtered scan | 192.3 | 140.9 |
+| Product join and grouped sum | 457.4 | 187.7 |
+| Row number by product | 198.7 | 193.1 |
 
 ## From seconds to monthly cost
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use iceberg::NamespaceIdent;
 use iceberg_datafusion::IcebergCatalogProvider;
-use opensnow_control::{service::guard_sql_with_attaches, attaches::{Registry, Action}, uses_storage_writer, Access, CostRecord, Definition, MetricRef, QueryResult};
+use opensnow_control::{WarehouseSizing, service::guard_sql_with_attaches, attaches::{Registry, Action}, uses_storage_writer, Access, CostRecord, Definition, MetricRef, QueryResult};
 use opensnow_control::definitions::resolve_metrics;
 use opensnow_control::ai::{self, AiRuntime, AiStore};
 use opensnow_engine::{EngineService, ResourceGroup, TenantCostSummary};
@@ -36,6 +36,13 @@ pub struct LocalDb {
 
 impl LocalDb {
     pub async fn open(root: impl Into<std::path::PathBuf>, cost_cap_units: Option<u64>) -> Result<Self, BoxError> {
+        Self::open_with_sizing(root, cost_cap_units, None).await
+    }
+
+    pub async fn open_with_sizing(root: impl Into<std::path::PathBuf>, cost_cap_units: Option<u64>,
+        sizing: Option<WarehouseSizing>) -> Result<Self, BoxError> {
+        let group = WarehouseSizing::resource_group(sizing, cost_cap_units);
+        group.validate()?;
         let root = root.into();
         std::fs::create_dir_all(&root)?;
         let storage = Arc::new(
@@ -53,7 +60,7 @@ impl LocalDb {
             }
         }
         let mut engine = EngineService::new();
-        engine.register_tenant(LOCAL_TENANT, ResourceGroup { cost_cap_units, ..ResourceGroup::default() })?;
+        engine.register_tenant(LOCAL_TENANT, group)?;
         let provider = IcebergCatalogProvider::try_new(storage.catalog.clone()).await.map_err(|e| -> BoxError { Box::new(e) })?;
         engine.context(LOCAL_TENANT)?.register_catalog("ice", Arc::new(provider));
         let metadata = sqlx::SqlitePool::connect_with(
@@ -102,6 +109,10 @@ impl LocalDb {
         ai.register(engine.context(LOCAL_TENANT)?);
         let shares = Registry::local(metadata.clone(), engine.context(LOCAL_TENANT)?).await?;
         Ok(Self { engine: Mutex::new(LocalEngine { shares, ai, service: engine, ai_usage: Default::default(), refs: Default::default() }), storage, metadata, root })
+    }
+
+    pub async fn resource_group(&self) -> Result<ResourceGroup, BoxError> {
+        Ok(self.engine.lock().await.service.resource_group(LOCAL_TENANT)?.clone())
     }
 
     /// Runs one statement through the hosted guard, so table names are

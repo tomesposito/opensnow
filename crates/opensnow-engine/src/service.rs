@@ -23,6 +23,16 @@ pub struct ResourceGroup {
     pub queue_timeout: Duration,
     pub cost_cap_units: Option<u64>,
 }
+impl ResourceGroup {
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.memory_bytes == 0 || self.target_partitions == 0 || self.max_concurrent == 0
+            || self.max_concurrent.checked_add(self.queue_capacity).is_none_or(|n| n > Semaphore::MAX_PERMITS)
+        {
+            return Err(EngineError::InvalidResourceGroup);
+        }
+        Ok(())
+    }
+}
 impl Default for ResourceGroup {
     fn default() -> Self {
         Self {
@@ -130,7 +140,7 @@ pub struct QueryResult {
 /// In-process SQL endpoint. Transport and authentication belong to later slices.
 #[derive(Default)]
 pub struct EngineService {
-    tenants: HashMap<String, Arc<Tenant>>,
+    tenants: HashMap<String, Tenant>,
     rates: MeteringRates,
 }
 impl EngineService {
@@ -159,14 +169,10 @@ impl EngineService {
         if self.tenants.contains_key(&name) {
             return Err(EngineError::TenantAlreadyRegistered);
         }
-        let capacity = group.max_concurrent.checked_add(group.queue_capacity)
-            .filter(|n| *n <= Semaphore::MAX_PERMITS)
-            .ok_or(EngineError::InvalidResourceGroup)?;
-        if group.memory_bytes == 0 || group.target_partitions == 0 || group.max_concurrent == 0 {
-            return Err(EngineError::InvalidResourceGroup);
-        }
+        group.validate()?;
+        let capacity = group.max_concurrent + group.queue_capacity;
         let context = super::session_with_limits(group.memory_bytes, group.target_partitions)?;
-        self.tenants.insert(name, Arc::new(Tenant {
+        self.tenants.insert(name, Tenant {
             context,
             outstanding: Arc::new(Semaphore::new(capacity)),
             running: Arc::new(Semaphore::new(group.max_concurrent)),
@@ -175,14 +181,40 @@ impl EngineService {
             cost_sequence_start: last_seq,
             rates: self.rates,
             group,
-        }));
+        });
         Ok(())
     }
+    pub fn resource_group(&self, name: &str) -> Result<&ResourceGroup, EngineError> {
+        Ok(&self.tenant(name)?.group)
+    }
+
+    /// Prepare the new pool before committing a settings change. Keep the
+    /// tenant's catalogs, charges and receipts when installing it.
+    pub fn prepare_resize<'a>(&'a mut self, name: &str, memory_bytes: usize, max_concurrent: usize)
+        -> Result<impl FnOnce() + use<'a>, EngineError>
+    {
+        let tenant = self.tenants.get_mut(name).ok_or(EngineError::UnknownTenant)?;
+        let group = ResourceGroup { memory_bytes, max_concurrent, ..tenant.group.clone() };
+        group.validate()?;
+        let context = super::session_with_limits(memory_bytes, group.target_partitions)?;
+        for name in tenant.context.catalog_names() {
+            if let Some(catalog) = tenant.context.catalog(&name) {
+                context.register_catalog(&name, catalog);
+            }
+        }
+        Ok(move || {
+            tenant.context = context;
+            tenant.outstanding = Arc::new(Semaphore::new(max_concurrent + group.queue_capacity));
+            tenant.running = Arc::new(Semaphore::new(max_concurrent));
+            tenant.group = group;
+        })
+    }
+
     pub fn unregister_tenant(&mut self, name: &str) -> Result<(), EngineError> {
         self.tenants.remove(name).map(|_| ()).ok_or(EngineError::UnknownTenant)
     }
     pub fn is_registered(&self, name: &str) -> bool { self.tenants.contains_key(name) }
-    fn tenant(&self, name: &str) -> Result<&Arc<Tenant>, EngineError> {
+    fn tenant(&self, name: &str) -> Result<&Tenant, EngineError> {
         self.tenants.get(name).ok_or(EngineError::UnknownTenant)
     }
     /// Trusted setup access for table/view registration. Queries using this directly bypass enforcement.
@@ -283,7 +315,7 @@ impl EngineService {
         // exhausted) happen before any query executes and leave no cost
         // record. Everything past this point leaves exactly one.
         let _guard = self.acquire(name).await?;
-        let tenant = self.tenant(name)?.clone();
+        let tenant = self.tenant(name)?;
         let mut batches = Vec::new();
         let mut schema = None;
         let mut cost = 0u64;

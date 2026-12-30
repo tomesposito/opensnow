@@ -12,7 +12,7 @@ Schema setup is plain SQL in the crate, applied by `ensure_schema`. It is
 idempotent and uses no migration framework. The control plane stores the following tables.
 
 - tenants: id (text primary key), name (unique), status (active,
-  suspended, or deleted), cost_cap_units (nullable bigint), namespace
+  suspended, or deleted), cost_cap_units, memory_bytes and max_concurrent (nullable bigints), namespace
   (unique), created_at, updated_at.
 - users: id (text primary key), tenant_id (references tenants), login,
   credential_hash, role (admin or member), status, created_at,
@@ -41,7 +41,7 @@ Every tenant-scoped read filters by tenant id in the query itself.
 
 One call creates a tenant, its first admin user, and a first token with
 write scope, in one transaction. It then creates the tenant's catalog
-namespace and registers the tenant with the engine, using the cost cap
+namespace and registers the tenant with the engine, using the cost cap and sizing
 from the tenant record. If namespace creation or engine registration
 fails, the tenant is marked deleted, so nothing half-provisioned can
 authenticate.
@@ -87,7 +87,7 @@ caller cannot tell which check failed or whether a login exists.
   the engine. Other tenants are unaffected.
 - Restart: the engine starts empty when the hosted process restarts.
   An active tenant is registered again on its first query after the
-  restart, with the cost cap from its tenant record, so its tokens
+  restart, with the cost cap and sizing from its tenant record, so its tokens
   work with no re-provisioning. Suspended and deleted tenants are not
   registered again.
 
@@ -127,6 +127,26 @@ The isolation test proves the shape. Two tenants each create a table
 named events and load different rows. Each reads back only its own rows.
 Tenant B cannot list or query tenant A's table by a qualified name, and
 A's token used against B's scope fails.
+
+## Warehouse sizing
+
+The final argument to `provision_tenant` is `Option<WarehouseSizing>`.
+Hosted `POST /api/provision` and `provision_database` accept the same
+optional `sizing` object alongside `cost_cap_units`. For the Gate 1 size
+include `"sizing":{"memory_bytes":2147483648,"max_concurrent":1}`.
+Both values must be positive integers that fit a Postgres bigint.
+Concurrency plus queue capacity must fit the engine semaphore.
+Invalid sizes fail before the tenant insert. Omission or null leaves
+both columns null, as on existing rows after schema setup. These
+tenants use 64 MiB and one running query.
+
+An admin with write scope can send that object in
+`{"sizing":{"memory_bytes":2147483648,"max_concurrent":1}}` to
+`POST /api/sizing` or `update_sizing`. The token selects the tenant.
+Use `{"sizing":null}` to restore defaults. Resizing replaces the active
+pool and admission limits under the engine lock, preserving the cap,
+charges, query history and attached catalogs. Cold and suspended tenants
+use their stored size on first use or unsuspend.
 
 ## Cost caps
 

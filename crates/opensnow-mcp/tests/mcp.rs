@@ -50,7 +50,7 @@ async fn local_mcp_end_to_end() -> TestResult {
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter()
         .map(|t| t["name"].as_str().unwrap()).collect();
     for expected in ["list_ai_functions", "get_ai_provider", "set_ai_provider", "delete_ai_provider",
-        "provision_database", "attach_catalog", "list_attached_catalogs",
+        "provision_database", "update_sizing", "attach_catalog", "list_attached_catalogs",
         "detach_catalog", "list_tables", "describe_table", "search_schema",
         "sample_rows", "query", "execute_write", "cost_records", "cost_summary", "docs_search"] {
         assert!(names.contains(&expected), "missing tool {expected}");
@@ -180,11 +180,17 @@ async fn local_and_hosted_run_identically() -> TestResult {
     let hosted = McpServer::hosted(fx.plane.clone());
     let start = Instant::now();
     let provisioned = call(&hosted, "provision_database", json!({
+        "sizing": {"memory_bytes": 134217728, "max_concurrent": 2},
         "name": "agentco", "admin_login": "admin@agentco.test", "admin_password": "s3cret-admin-pass",
     }), None).await;
     assert!(start.elapsed().as_secs() < 5, "hosted provisioning took {:?}", start.elapsed());
     let token = provisioned["token"].as_str().unwrap().to_string();
     assert!(token.starts_with("osn_"));
+    let id = provisioned["tenant_id"].as_str().unwrap();
+    assert_eq!(fx.plane.resource_group(id).await?.max_concurrent, 2);
+    let reset = call(&hosted, "update_sizing", json!({"sizing":null}), Some(&token)).await;
+    assert_eq!(reset["tenant_id"], id);
+    assert_eq!(fx.plane.resource_group(id).await?.max_concurrent, 1);
 
     // No token, no data.
     let err = call_err(&hosted, "list_tables", json!({}), None).await;
@@ -234,9 +240,19 @@ async fn http_transport_end_to_end() -> TestResult {
     assert_eq!(status, 401, "unauthenticated execute must be 401");
 
     let (status, provisioned) = http_request(addr, &req("POST", "/api/provision", None,
-        &json!({"name": "httpco", "admin_login": "a@httpco.test", "admin_password": "s3cret-admin-pass"}))).await;
+        &json!({"sizing":{"memory_bytes":134217728,"max_concurrent":2}, "name": "httpco", "admin_login": "a@httpco.test", "admin_password": "s3cret-admin-pass"}))).await;
     assert_eq!(status, 200, "provision said {provisioned}");
     let token = provisioned["token"].as_str().unwrap().to_string();
+
+    let id = provisioned["tenant_id"].as_str().unwrap();
+    assert_eq!(fx.plane.resource_group(id).await?.memory_bytes, 134217728);
+    for bad in [json!({}), json!({"sizing":{"max_concurrent":2}}), json!({"sizing":{"memory_bytes":0,"max_concurrent":1}})] {
+        assert_eq!(http_request(addr, &req("POST", "/api/sizing", Some(&token), &bad)).await.0, 400);
+    }
+    let resize = json!({"sizing":{"memory_bytes":268435456,"max_concurrent":3}});
+    assert_eq!(http_request(addr, &req("POST", "/api/sizing", None, &resize)).await.0, 401);
+    assert_eq!(http_request(addr, &req("POST", "/api/sizing", Some(&token), &resize)).await.0, 200);
+    assert_eq!(fx.plane.resource_group(id).await?.max_concurrent, 3);
 
     for sql in [CREATE, INSERT] {
         let (status, out) = http_request(addr, &req("POST", "/api/execute", Some(&token), &json!({"sql": sql}))).await;
@@ -365,7 +381,7 @@ async fn local_mcp_merge_and_query_split() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_merge_and_scopes() -> TestResult {
     let Some(fx) = setup("merge").await? else { return Ok(()); };
-    let p = fx.plane.provision_tenant("merge", "admin@merge.test", "s3cret-admin-pass", None, None).await?;
+    let p = fx.plane.provision_tenant("merge", "admin@merge.test", "s3cret-admin-pass", None, None, None).await?;
     let server = McpServer::hosted(fx.plane.clone());
     check_mcp_merge(&server, Some(&p.token)).await;
     let read = fx.plane.issue_token(&p.tenant.id, &p.admin_user.id,
@@ -422,14 +438,14 @@ const PAYROLL_QUERY: &str = "SELECT * FROM metrics.payroll ORDER BY dept";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn definition_mcp_parity_and_single_receipt() -> TestResult {
     let Some(fx) = setup("defs").await? else { return Ok(()); };
-    let admin = fx.plane.provision_tenant("agency", "tom", "test-password", None, None).await?;
+    let admin = fx.plane.provision_tenant("agency", "tom", "test-password", None, None, None).await?;
     let hosted = McpServer::hosted(fx.plane.clone());
     let temp = tempfile::tempdir()?;
     let local = McpServer::local(LocalDb::open(temp.path(), None).await?);
     let mut results = vec![];
     for (server, auth) in [(&hosted, Some(admin.token.as_str())), (&local, None)] {
         let tools = rpc(server, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), auth).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 26);
         for sql in [CREATE, INSERT] {
             let out = call(server, "execute_write", json!({"sql": sql}), auth).await;
             assert_eq!(out["definitions_used"], json!([]), "{out}");
@@ -517,11 +533,11 @@ async fn shared_catalog_funnel() -> TestResult {
     let share = share::Share::start().await;
     let owner = fx
         .plane
-        .provision_tenant("owner", "admin", "pass", None, None)
+        .provision_tenant("owner", "admin", "pass", None, None, None)
         .await?;
     let other = fx
         .plane
-        .provision_tenant("other", "admin", "pass", None, None)
+        .provision_tenant("other", "admin", "pass", None, None, None)
         .await?;
     let read = fx
         .plane
@@ -557,6 +573,12 @@ async fn shared_catalog_funnel() -> TestResult {
         assert_eq!(share.lists.load(Ordering::SeqCst), before + 1);
         assert_eq!(result["namespaces"], 1, "{result}");
         assert_eq!(result["tables"], 1);
+        if auth.is_some() {
+            let resize = json!({"sizing":{"memory_bytes":134217728,"max_concurrent":2}});
+            assert!(call_err(server, "update_sizing", resize.clone(), Some(&read.token)).await.contains("write scope"));
+            let updated = call(server, "update_sizing", resize.clone(), auth).await;
+            assert_eq!(updated["sizing"], resize["sizing"]);
+        }
         let list = call(server, "list_attached_catalogs", json!({}), auth).await;
         assert_eq!(list["attaches"][0]["expires_at"], "2027-01-02");
         assert!(!list.to_string().contains("secret") && !list.to_string().contains("fixture-pass"));
@@ -728,3 +750,52 @@ async fn shared_catalog_funnel() -> TestResult {
 mod ai_provider;
 #[path="support/ai_cases.rs"]
 mod ai_cases;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_open_uses_the_requested_size_for_this_session() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let size = opensnow_control::WarehouseSizing { memory_bytes: 256 << 20, max_concurrent: 3 };
+    let db = LocalDb::open_with_sizing(temp.path(), Some(10), Some(size)).await?;
+    let group = db.resource_group().await?;
+    assert_eq!((group.memory_bytes, group.max_concurrent, group.cost_cap_units), (256 << 20, 3, Some(10)));
+    assert_eq!(db.execute("SELECT 1").await?.outcome.rows_returned, 1);
+    drop(db);
+    let db = LocalDb::open(temp.path(), None).await?;
+    let group = db.resource_group().await?;
+    assert_eq!((group.memory_bytes, group.max_concurrent, group.cost_cap_units), (64 << 20, 1, None));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_size_scan_join_and_window() -> TestResult {
+    let Some(fx) = setup("defaultsize").await? else { return Ok(()); };
+    let p = fx.plane.provision_tenant("default", "admin", "password", None, None, None).await?;
+    let group = fx.plane.resource_group(&p.tenant.id).await?;
+    assert_eq!((group.memory_bytes, group.max_concurrent), (64 << 20, 1));
+    let temp = tempfile::tempdir()?;
+    let local = LocalDb::open(temp.path(), None).await?;
+    // Reduced sales fact and product dimension for the Gate 1 reporting shapes.
+    let values = (1..=2048).map(|i| format!("({i}, {}, 10)", i % 2)).collect::<Vec<_>>().join(",");
+    for sql in [
+        "CREATE TABLE sales_fact (order_id BIGINT NOT NULL, product_id BIGINT, amount BIGINT)",
+        &format!("INSERT INTO sales_fact VALUES {values}"),
+        "CREATE TABLE dim_product (product_id BIGINT NOT NULL, category VARCHAR)",
+        "INSERT INTO dim_product VALUES (0, 'Hardware'), (1, 'Software')",
+    ] {
+        fx.plane.execute_authenticated(&p.token, sql).await?;
+        local.execute(sql).await?;
+    }
+    for (kind, sql, expected) in [
+        ("scan", "SELECT order_id FROM sales_fact WHERE order_id > 2046 ORDER BY order_id", json!([["2047"],["2048"]])),
+        ("join", "SELECT p.category, SUM(f.amount) FROM sales_fact f JOIN dim_product p ON f.product_id = p.product_id GROUP BY p.category ORDER BY p.category", json!([["Hardware","10240"],["Software","10240"]])),
+        ("window", "SELECT order_id, ROW_NUMBER() OVER (PARTITION BY product_id ORDER BY order_id DESC) AS rn FROM sales_fact ORDER BY order_id LIMIT 3", json!([["1","1024"],["2","1024"],["3","1023"]])),
+    ] {
+        let hosted = fx.plane.execute_authenticated(&p.token, sql).await?;
+        let embedded = local.execute(sql).await?;
+        for (mode, result) in [("hosted", hosted), ("local", embedded)] {
+            println!("{mode} {kind} {:?}", result.outcome.elapsed);
+            assert_eq!(opensnow_mcp::batches_to_json(&result.batches)["rows"], expected, "{mode} {kind}");
+        }
+    }
+    fx.teardown().await
+}
