@@ -34,6 +34,24 @@ uses the cleartext-password authentication exchange inside TLS. If the
 BI tool asks for a schema, use the namespace returned by
 `SELECT current_schema()`.
 
+## Connection and session limits
+
+- The listener accepts up to 128 concurrent connections across all tenants,
+  including connections still authenticating. It closes excess sockets
+  immediately before authentication, without sending a SQLSTATE.
+- After authentication, the server allows 10 minutes to read each client
+  message. On timeout it closes the connection without a SQLSTATE.
+  Query execution and response time do not count toward this deadline.
+- Each session can hold 64 named prepared statements and 32 named portals.
+  Parse or Bind beyond the limit returns `54000` (program limit exceeded).
+  Close frees a slot. The unnamed statement and portal can be replaced
+  without using named slots.
+- Each session can retain up to 64 MiB of portal results, measured by
+  Arrow array memory or text value bytes. Describe or Execute returns
+  `54000` if the new result would exceed the budget. A suspended portal
+  retains the full result until completion or Close. Sync outside a
+  transaction clears all portals. Simple queries do not use this budget.
+
 ## Query and browse
 
 The endpoint supports simple queries and text-format prepared queries.

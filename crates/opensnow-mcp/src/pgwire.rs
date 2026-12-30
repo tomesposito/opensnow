@@ -14,10 +14,38 @@ use opensnow_control::{ControlPlane, Principal};
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use self::protocol::{cstring, read_body, read_message, send, send_error, Error, Input, Result};
 use self::sql::{Prepared, Reply, Shape};
+
+const MAX_CONNECTIONS: usize = 128;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_STATEMENTS: usize = 64;
+const MAX_PORTALS: usize = 32;
+const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct PgLimits {
+    pub max_connections: usize,
+    pub idle_timeout: Duration,
+    pub max_statements: usize,
+    pub max_portals: usize,
+    pub max_retained_bytes: usize,
+}
+
+impl Default for PgLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONNECTIONS,
+            idle_timeout: IDLE_TIMEOUT,
+            max_statements: MAX_STATEMENTS,
+            max_portals: MAX_PORTALS,
+            max_retained_bytes: MAX_RETAINED_BYTES,
+        }
+    }
+}
 
 const VERSION: &str = "16.0 (opensnow 0.1.0)";
 const PROTOCOL_V3: u32 = 196608;
@@ -51,12 +79,26 @@ pub async fn serve_pg(
     plane: Arc<ControlPlane>,
     tls_config: Option<Arc<ServerConfig>>,
 ) -> io::Result<()> {
+    serve_pg_with_limits(listener, plane, tls_config, PgLimits::default()).await
+}
+
+pub async fn serve_pg_with_limits(
+    listener: TcpListener,
+    plane: Arc<ControlPlane>,
+    tls_config: Option<Arc<ServerConfig>>,
+    limits: PgLimits,
+) -> io::Result<()> {
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
     loop {
         let (stream, _) = listener.accept().await?;
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
         let plane = plane.clone();
         let tls = tls_config.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, plane, tls).await;
+            let _permit = permit;
+            let _ = connection(stream, plane, tls, limits).await;
         });
     }
 }
@@ -90,6 +132,7 @@ async fn connection(
     tcp: TcpStream,
     plane: Arc<ControlPlane>,
     tls: Option<Arc<ServerConfig>>,
+    limits: PgLimits,
 ) -> Result<()> {
     tcp.set_nodelay(true)?;
     let require_tls = tls.is_some();
@@ -101,7 +144,7 @@ async fn connection(
         let authenticated = if require_tls && !encrypted {
             Err(Error::auth())
         } else {
-            authenticate(&mut *stream, &startup, &plane).await
+            authenticate(&mut *stream, &startup, &plane, limits).await
         };
         match authenticated {
             Ok(session) => Ok((stream, Some(session))),
@@ -123,6 +166,7 @@ async fn authenticate(
     stream: &mut dyn Stream,
     startup: &[u8],
     plane: &ControlPlane,
+    limits: PgLimits,
 ) -> Result<Session> {
     let mut input = Input::new(startup);
     if input.u32()? != PROTOCOL_V3 {
@@ -172,6 +216,7 @@ async fn authenticate(
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let session = Session {
+        limits,
         principal,
         pid,
         encoding: encoding.into(),
@@ -206,9 +251,11 @@ struct Portal {
     sql: String,
     reply: Option<Reply>,
     position: usize,
+    retained_bytes: usize,
 }
 
 struct Session {
+    limits: PgLimits,
     principal: Principal,
     pid: u32,
     encoding: String,
@@ -216,6 +263,10 @@ struct Session {
     failed_sequence: bool,
     statements: HashMap<String, Prepared>,
     portals: HashMap<String, Portal>,
+}
+
+fn named_count<T>(entries: &HashMap<String, T>) -> usize {
+    entries.len() - usize::from(entries.contains_key(""))
 }
 
 impl Session {
@@ -243,7 +294,9 @@ impl Session {
 
     async fn run(&mut self, stream: &mut dyn Stream, plane: &ControlPlane) -> Result<()> {
         loop {
-            let (kind, body) = read_message(stream).await?;
+            let (kind, body) = tokio::time::timeout(self.limits.idle_timeout, read_message(stream))
+                .await
+                .map_err(io::Error::other)??;
             if kind == b'X' {
                 return Ok(());
             }
@@ -327,6 +380,9 @@ impl Session {
                 if !name.is_empty() && self.statements.contains_key(name) {
                     return Err(Error::new("42P05", "prepared statement already exists"));
                 }
+                if !name.is_empty() && named_count(&self.statements) >= self.limits.max_statements {
+                    return Err(Error::new("54000", "too many prepared statements"));
+                }
                 if name.is_empty() {
                     self.statements.remove("");
                     self.portals.remove("");
@@ -355,16 +411,20 @@ impl Session {
                     .statements
                     .get(statement)
                     .ok_or_else(Error::statement)?;
-                let query = prepared.bind(&params)?;
                 if !name.is_empty() && self.portals.contains_key(name) {
                     return Err(Error::new("42P03", "portal already exists"));
                 }
+                if !name.is_empty() && named_count(&self.portals) >= self.limits.max_portals {
+                    return Err(Error::new("54000", "too many portals"));
+                }
+                let query = prepared.bind(&params)?;
                 self.portals.insert(
                     name.into(),
                     Portal {
                         sql: query,
                         reply: None,
                         position: 0,
+                        retained_bytes: 0,
                     },
                 );
                 send(stream, b'2', &[]).await?;
@@ -418,12 +478,12 @@ impl Session {
                 input.end()?;
                 self.populate(plane, name).await?;
                 let portal = self.portals.get_mut(name).unwrap();
-                portal.position = portal
-                    .reply
-                    .as_ref()
-                    .unwrap()
-                    .send(stream, portal.position, max_rows)
-                    .await?;
+                let reply = portal.reply.as_mut().unwrap();
+                portal.position = reply.send(stream, portal.position, max_rows).await?;
+                if reply.release_if_complete(portal.position) {
+                    portal.position = 0;
+                    portal.retained_bytes = 0;
+                }
             }
             b'C' => {
                 let target = input.byte()?;
@@ -466,7 +526,16 @@ impl Session {
         if portal.reply.is_none() {
             let query = portal.sql.clone();
             let reply = sql::execute(self, plane, &query).await?;
-            self.portals.get_mut(name).unwrap().reply = Some(reply);
+            // Sum live portals so Close, Sync and unnamed replacement release
+            // their charges automatically.
+            let retained: usize = self.portals.values().map(|p| p.retained_bytes).sum();
+            let bytes = reply.retained_bytes();
+            if bytes > self.limits.max_retained_bytes - retained {
+                return Err(Error::new("54000", "portal result size limit exceeded"));
+            }
+            let portal = self.portals.get_mut(name).unwrap();
+            portal.retained_bytes = bytes;
+            portal.reply = Some(reply);
         }
         Ok(())
     }
