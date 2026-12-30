@@ -991,6 +991,51 @@ async fn session_statements_and_error_recovery() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_types_match_result_metadata() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let tenant = fixture.tenant("tenant_a").await?;
+    let listener = fixture.listener(None).await?;
+    let mut client = listener.connect("tenant_a", &tenant.token).await?;
+    let create = client
+        .query(
+            "CREATE TABLE samples (
+            reading REAL, payload BYTEA, amount DECIMAL(12, 3), observed TIMESTAMP(6)
+        )",
+        )
+        .await?;
+    assert_eq!(kinds(&create), b"CZ", "{create:?}");
+    let columns = client
+        .query(
+            "SELECT data_type FROM information_schema.columns
+             WHERE table_name = 'samples' ORDER BY ordinal_position",
+        )
+        .await?;
+    let names = texts(&columns);
+    assert_eq!(
+        names,
+        ["real", "bytea", "numeric", "timestamp without time zone"]
+    );
+    let attrs = client
+        .query(
+            "SELECT a.atttypid, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
+             FROM pg_catalog.pg_attribute a ORDER BY a.attnum",
+        )
+        .await?;
+    let result = client.query("SELECT * FROM samples").await?;
+    let oids = field_oids(&result);
+    assert_eq!(oids, [700, 17, 1700, 1114]);
+    let expected: Vec<_> = oids
+        .iter()
+        .zip(names)
+        .flat_map(|(oid, name)| [oid.to_string(), name])
+        .collect();
+    assert_eq!(texts(&attrs), expected, "{attrs:?}");
+    fixture.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalogs_are_tenant_scoped_and_unmetered() -> TestResult {
     let Some(fixture) = Fixture::start().await? else {
         return Ok(());

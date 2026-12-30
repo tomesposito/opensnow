@@ -826,7 +826,7 @@ fn arrow_oid(kind: &DataType) -> u32 {
         DataType::Date32 | DataType::Date64 => 1082,
         DataType::Timestamp(..) => 1114,
         DataType::Time32(..) | DataType::Time64(..) => 1083,
-        DataType::Binary => 17,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => 17,
         _ => 25,
     }
 }

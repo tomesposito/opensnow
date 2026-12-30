@@ -1,12 +1,14 @@
+use arrow::datatypes::{DataType, TimeUnit};
 use opensnow_control::{ControlPlane, Principal};
 use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectName, OrderByKind,
-    SelectItem, SetExpr, TableFactor, UnaryOperator, Value,
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    JoinConstraint, JoinOperator, ObjectName, OrderByKind, SelectItem, SetExpr, TableFactor,
+    UnaryOperator, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use super::{string_literal, Error, Field, Reply, Result};
+use super::{arrow_oid, format_type, string_literal, Error, Field, Reply, Result};
 
 // The unfiltered psql 16 \dt query. A tenant namespace is visible on this
 // connection. There are no system, TOAST, partitioned or access-method rows.
@@ -93,6 +95,16 @@ fn identifier_matches(ident: &impl ToString, name: &str) -> bool {
 
 impl Source {
     fn columns(self) -> &'static [(&'static str, u32)] {
+        let fields = self.row_fields();
+        // The computed format_type projection is not a pg_attribute column.
+        if matches!(self, Self::Attribute) {
+            &fields[..fields.len() - 1]
+        } else {
+            fields
+        }
+    }
+
+    fn row_fields(self) -> &'static [(&'static str, u32)] {
         match self {
             Self::Tables => &[
                 ("table_catalog", 25),
@@ -120,6 +132,8 @@ impl Source {
                 ("attnum", 21),
                 ("attrelid", 26),
                 ("attisdropped", 16),
+                ("atttypmod", 23),
+                ("format_type", 25),
             ],
             Self::Psql => &[("Schema", 25), ("Name", 25), ("Type", 25), ("Owner", 25)],
         }
@@ -243,6 +257,29 @@ impl Query {
                 .position(|(column, _)| identifier_matches(name, column))
                 .ok_or_else(Error::unsupported)
         };
+        let projected_column = |expr: &Expr| {
+            if let Expr::Function(function) = expr {
+                let FunctionArguments::List(args) = &function.args else {
+                    return Err(Error::unsupported());
+                };
+                let [FunctionArg::Unnamed(FunctionArgExpr::Expr(oid)), FunctionArg::Unnamed(FunctionArgExpr::Expr(modifier))] =
+                    args.args.as_slice()
+                else {
+                    return Err(Error::unsupported());
+                };
+                let name = function.name.to_string().to_ascii_lowercase();
+                if matches!(source, Source::Attribute)
+                    && matches!(name.as_str(), "format_type" | "pg_catalog.format_type")
+                    && expr.to_string() == format!("{}({oid}, {modifier})", function.name)
+                    && source.columns()[column(oid)?].0 == "atttypid"
+                    && source.columns()[column(modifier)?].0 == "atttypmod"
+                {
+                    return Ok(source.columns().len());
+                }
+                return Err(Error::unsupported());
+            }
+            column(expr)
+        };
         let projection = match select.projection.as_slice() {
             [item @ SelectItem::Wildcard(_)] if item.to_string() == "*" => {
                 standard_projection(source)
@@ -251,8 +288,8 @@ impl Query {
                 .iter()
                 .map(|field| match field {
                     SelectItem::UnnamedExpr(expr) => {
-                        let index = column(expr)?;
-                        Ok((index, source.columns()[index].0.into()))
+                        let index = projected_column(expr)?;
+                        Ok((index, source.row_fields()[index].0.into()))
                     }
                     SelectItem::ExprWithAlias { expr, alias } => {
                         let name = if alias.quote_style.is_some() {
@@ -260,7 +297,7 @@ impl Query {
                         } else {
                             alias.value.to_ascii_lowercase()
                         };
-                        Ok((column(expr)?, name))
+                        Ok((projected_column(expr)?, name))
                     }
                     _ => Err(Error::unsupported()),
                 })
@@ -315,7 +352,7 @@ impl Query {
     pub fn fields(&self) -> Vec<Field> {
         self.projection
             .iter()
-            .map(|(index, name)| (name.clone(), self.source.columns()[*index].1))
+            .map(|(index, name)| (name.clone(), self.source.row_fields()[*index].1))
             .collect()
     }
 
@@ -362,21 +399,24 @@ impl Query {
                     let columns = plane.describe_table_fields(principal, &table).await?;
                     for (index, (column, required)) in columns.into_iter().enumerate() {
                         let position = (index + 1).to_string();
+                        let (type_oid, type_name) = iceberg_type(&column.data_type)?;
                         rows.push(match self.source {
                             Source::Columns => text([
                                 namespace,
                                 &table,
                                 &column.name,
                                 &position,
-                                &column.data_type.to_ascii_lowercase(),
+                                &type_name,
                                 if required { "NO" } else { "YES" },
                             ]),
                             _ => text([
                                 &column.name,
-                                &iceberg_oid(&column.data_type).to_string(),
+                                &type_oid.to_string(),
                                 &position,
                                 &oid,
                                 "false",
+                                "-1",
+                                &type_name,
                             ]),
                         });
                     }
@@ -401,7 +441,7 @@ impl Query {
             for (column, asc) in &self.order {
                 let left = left[*column].as_deref();
                 let right = right[*column].as_deref();
-                let comparison = if matches!(self.source.columns()[*column].1, 21 | 23 | 26) {
+                let comparison = if matches!(self.source.row_fields()[*column].1, 21 | 23 | 26) {
                     left.and_then(|value| value.parse::<i64>().ok())
                         .cmp(&right.and_then(|value| value.parse::<i64>().ok()))
                 } else {
@@ -447,20 +487,29 @@ fn text<const N: usize>(values: [&str; N]) -> Row {
         .collect()
 }
 
-fn iceberg_oid(kind: &str) -> u32 {
-    match kind.to_ascii_lowercase().as_str() {
-        "boolean" => 16,
-        "int" => 23,
-        "bigint" => 20,
-        "float" => 700,
-        "double" => 701,
-        "date" => 1082,
-        "time" => 1083,
-        "timestamp" | "timestamp with time zone" | "timestamp_ns" | "timestamptz_ns" => 1114,
-        "binary" => 17,
-        kind if kind.starts_with("decimal(") => 1700,
-        _ => 25,
-    }
+// Use the same Arrow families as RowDescription, then resolve the name
+// through format_type. The wire advertises no typmod, so decimal precision
+// and timestamp resolution do not change the PostgreSQL base type.
+fn iceberg_type(kind: &str) -> Result<(u32, String)> {
+    let arrow = match kind.to_ascii_lowercase().as_str() {
+        "boolean" => DataType::Boolean,
+        "int" => DataType::Int32,
+        "bigint" => DataType::Int64,
+        "float" => DataType::Float32,
+        "double" => DataType::Float64,
+        "date" => DataType::Date32,
+        "time" => DataType::Time64(TimeUnit::Microsecond),
+        // All timestamp variants currently use the wire's zone-less OID.
+        "timestamp" | "timestamp with time zone" | "timestamp_ns" | "timestamptz_ns" => {
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        }
+        "binary" => DataType::LargeBinary,
+        kind if kind.starts_with("decimal(") => DataType::Decimal128(38, 0),
+        // VARCHAR, UUID (fixed-size binary), and nested values travel as text.
+        _ => DataType::Utf8,
+    };
+    let oid = arrow_oid(&arrow);
+    Ok((oid, format_type(oid, -1)?))
 }
 
 enum Operand {
@@ -646,4 +695,50 @@ fn like(text: &str, pattern: &str) -> bool {
         }
     }
     matches[text.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iceberg::arrow::type_to_arrow_type;
+    use iceberg::spec::{PrimitiveType as P, Type};
+
+    #[test]
+    fn catalog_names_match_iceberg_result_types() {
+        let timestamp = "timestamp without time zone";
+        for (storage, primitive, oid, name) in [
+            ("BOOLEAN", P::Boolean, 16, "boolean"),
+            ("INT", P::Int, 23, "integer"),
+            ("BIGINT", P::Long, 20, "bigint"),
+            ("FLOAT", P::Float, 700, "real"),
+            ("DOUBLE", P::Double, 701, "double precision"),
+            ("VARCHAR", P::String, 25, "text"),
+            ("DATE", P::Date, 1082, "date"),
+            ("time", P::Time, 1083, "time without time zone"),
+            ("TIMESTAMP", P::Timestamp, 1114, timestamp),
+            ("TIMESTAMP WITH TIME ZONE", P::Timestamptz, 1114, timestamp),
+            ("timestamp_ns", P::TimestampNs, 1114, timestamp),
+            ("timestamptz_ns", P::TimestamptzNs, 1114, timestamp),
+            ("UUID", P::Uuid, 25, "text"),
+            ("fixed(8)", P::Fixed(8), 25, "text"),
+            ("BINARY", P::Binary, 17, "bytea"),
+            (
+                "decimal(12, 3)",
+                P::Decimal {
+                    precision: 12,
+                    scale: 3,
+                },
+                1700,
+                "numeric",
+            ),
+        ] {
+            let arrow = type_to_arrow_type(&Type::Primitive(primitive)).unwrap();
+            assert_eq!(arrow_oid(&arrow), oid, "{storage}");
+            assert_eq!(
+                iceberg_type(storage).unwrap(),
+                (oid, name.into()),
+                "{storage}"
+            );
+        }
+    }
 }
