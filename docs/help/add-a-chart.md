@@ -41,6 +41,13 @@ bar splits into side by side bars, one per value. On a line, area, or
 scatter chart the group colors the lines or points. On a pie it names
 the slices, and on a heatmap it colors the cells.
 
+Group names and labels always match the results table exactly, even
+for very large whole numbers. If a number is too precise to draw,
+the chart shows it at reduced precision and tells you when that
+happens. The results table always shows the exact value.
+
+![The chart preview with a note about reduced precision below the bars](images/charts/precision-note.png)
+
 ## 3. Save the chart
 
 Select **Save chart**. Saving the chart also saves the worksheet with
@@ -71,7 +78,7 @@ If you change the query and run it again, check the chart still fits.
 The chart keeps the fields it was saved with. If a field is no longer
 in the result, open the editor and pick fields from the new result.
 
-Last updated December 29, 2026
+Last updated December 31, 2026
 
 ## Related articles
 
