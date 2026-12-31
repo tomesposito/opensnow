@@ -76,7 +76,7 @@ impl From<DataFusionError> for EngineError {
     }
 }
 struct Tenant {
-    context: SessionContext,
+    context: super::QuerySession,
     group: ResourceGroup,
     outstanding: Arc<Semaphore>,
     running: Arc<Semaphore>,

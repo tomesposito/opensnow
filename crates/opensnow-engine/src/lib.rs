@@ -1,5 +1,6 @@
 //! Tenant SQL service and analytical compatibility checks. See docs/ENGINE-SERVICE.md.
 mod compat;
+pub use compat::QuerySession;
 mod service;
 pub use service::*;
 mod metering;
@@ -18,11 +19,11 @@ use datafusion::logical_expr::{create_udf, ColumnarValue, ScalarFunctionImplemen
 use datafusion::prelude::*;
 
 /// Each tenant receives its own context and 64 MiB memory pool.
-pub fn session() -> Result<SessionContext> {
+pub fn session() -> Result<QuerySession> {
     session_with_limits(64 * 1024 * 1024, 2)
 }
 
-fn session_with_limits(memory_bytes: usize, target_partitions: usize) -> Result<SessionContext> {
+fn session_with_limits(memory_bytes: usize, target_partitions: usize) -> Result<QuerySession> {
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory_bytes)))
         .build_arc()?;
@@ -30,7 +31,7 @@ fn session_with_limits(memory_bytes: usize, target_partitions: usize) -> Result<
         SessionConfig::new().with_target_partitions(target_partitions), runtime);
     ctx.register_udf(net_price_udf());
     compat::register(&mut ctx)?;
-    Ok(ctx)
+    Ok(QuerySession(ctx))
 }
 
 fn net_price_udf() -> ScalarUDF {

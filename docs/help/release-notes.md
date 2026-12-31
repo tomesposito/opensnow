@@ -2,6 +2,10 @@
 
 ## December 31, 2026
 
+### New
+
+- You can now [use Snowflake date and time functions](check-snowflake-queries.md) to add days, count month boundaries and group events into reporting periods. Use `TRY_TO_DATE`, `TRY_TO_TIME` or `TRY_TO_TIMESTAMP` to keep a query running when a row contains unreadable text.
+
 ### Fixed
 
 - When the combined results are very large, a [dashboard refresh](build-a-dashboard.md) now stops early instead of trying to load everything at once. Skipped tiles tell you they did not run.
