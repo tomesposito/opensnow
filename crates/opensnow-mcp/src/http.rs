@@ -69,6 +69,10 @@ fn auth_failed() -> Response {
     json_response(401, json!({"error": "authentication failed"}))
 }
 
+// Bound both the serialized payload and the number of rows the browser renders.
+const MAX_DASHBOARD_REFRESH_BYTES: usize = 8_388_608;
+const MAX_DASHBOARD_REFRESH_ROWS: u64 = 100_000;
+
 async fn refresh_tile(
     plane: &ControlPlane, token: &str, worksheet: &opensnow_control::WorksheetRecord,
 ) -> (u16, Value) {
@@ -428,9 +432,22 @@ async fn route(server: Option<&HttpServer>, method: &str, path: &str, headers: &
             let mut results = Vec::with_capacity(tiles.len());
             let mut total = 0.0;
             let mut metered = false;
+            let mut bytes = 0;
+            let mut rows = 0;
             for tile in tiles {
+                // Keep the result that crosses the limit. Checking before the next query
+                // allows at most one tile payload of overshoot and avoids charging for skips.
+                if bytes >= MAX_DASHBOARD_REFRESH_BYTES || rows >= MAX_DASHBOARD_REFRESH_ROWS {
+                    results.push(json!({
+                        "worksheet_id": tile.worksheet.id, "status": 413,
+                        "data": {"error": "dashboard refresh budget exceeded: this tile did not run."}
+                    }));
+                    continue;
+                }
                 let (status, data) = refresh_tile(&server.plane, token, &tile.worksheet).await;
                 if status == 401 { return auth_failed(); }
+                bytes += data.to_string().len();
+                rows += data["outcome"]["rows_returned"].as_u64().unwrap_or(0);
                 if let Some(cost) = data["outcome"]["cost_dollars"].as_f64().or_else(|| data["cost_record"]["cost_dollars"].as_f64()) {
                     total += cost;
                     metered = true;

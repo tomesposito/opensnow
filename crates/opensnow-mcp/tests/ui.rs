@@ -609,3 +609,83 @@ fn chart_precision() {
         .expect("run chart precision checks with Node.js");
     assert!(status.success());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_refresh_stops_before_charging_for_skipped_tiles() -> TestResult {
+    let Some(fx) = setup("budget").await? else { return Ok(()); };
+    let (addr, server) = fx.serve_http().await;
+    let many_rows = "WITH digits AS (SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2
+        UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6
+        UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)
+        SELECT 1 FROM digits a CROSS JOIN digits b CROSS JOIN digits c
+        CROSS JOIN digits d CROSS JOIN digits e LIMIT 50000";
+    // Hit the row limit exactly, then independently cross the byte limit with nine single rows.
+    for (name, sql, executed, rows) in [
+        ("rowlimit", many_rows, 2, 50_000),
+        ("bytelimit", "SELECT repeat('x', 950000)", 9, 1),
+    ] {
+        let token = fx.plane.provision_tenant(name, "owner", "budget-password", None, None, None).await?.token;
+        let mut ids = Vec::new();
+        for i in 0..executed + 2 {
+            ids.push(fx.plane.save_worksheet(&token, None, &format!("Tile {i}"), sql).await?.id);
+        }
+        let board = fx.plane.save_dashboard(&token, None, name, &ids).await?;
+        let (status, _, body) = http_raw(addr, &req("POST", "/api/dashboards/refresh", Some(&token),
+            &json!({"dashboard_id": board.id}))).await;
+        assert_eq!(status, 200);
+        assert!(body.len() < 9 * 1024 * 1024);
+        let response: Value = serde_json::from_str(&body)?;
+        let tiles = response["tiles"].as_array().unwrap();
+        assert_eq!(tiles.len(), ids.len());
+        let (status, history) = http_json(addr, &req("GET", "/api/cost-records", Some(&token), &json!({}))).await;
+        assert_eq!(status, 200);
+        let records = history["records"].as_array().unwrap();
+        assert_eq!(records.len(), executed, "{name}: {}", tiles[0]["data"]["error"]);
+        let mut charged = 0.0;
+        for (i, tile) in tiles.iter().enumerate() {
+            assert_eq!(tile["worksheet_id"], ids[i]);
+            let data = &tile["data"];
+            if i < executed {
+                assert_eq!(tile["status"], 200);
+                assert_eq!(data["rows"].as_array().unwrap().len(), rows);
+                let outcome = &data["outcome"];
+                assert!(records.iter().any(|record| record["seq"] == outcome["cost_record_seq"]));
+                charged += outcome["cost_dollars"].as_f64().unwrap();
+            } else {
+                assert_eq!(tile["status"], 413);
+                assert!(data["error"].as_str().unwrap().starts_with("dashboard refresh budget exceeded:"));
+                assert!(data.get("cost_record").is_none());
+            }
+        }
+        assert_eq!(response["last_refresh"]["cost_dollars"], charged);
+    }
+    server.abort();
+    fx.teardown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_save_limits_reject_excess_tiles_and_oversized_results() -> TestResult {
+    let Some(fx) = setup("savelimits").await? else { return Ok(()); };
+    let token = fx.plane.provision_tenant("limits", "owner", "limits-password", None, None, None).await?.token;
+    let (addr, server) = fx.serve_http().await;
+    let ws = fx.plane.save_worksheet(&token, None, "Large", "SELECT repeat('x', 1048576)").await?;
+    let ids = vec![ws.id.clone(); opensnow_control::analytics::MAX_TILES_PER_DASHBOARD + 1];
+    let (status, error) = http_json(addr, &req("POST", "/api/dashboards", Some(&token),
+        &json!({"name": "Too many", "worksheet_ids": ids}))).await;
+    assert_eq!(status, 400);
+    assert!(error["error"].as_str().unwrap().contains("at most 24 tiles"));
+
+    let board = fx.plane.save_dashboard(&token, None, "Large", std::slice::from_ref(&ws.id)).await?;
+    let (status, error) = http_json(addr, &req("POST", "/api/dashboards/refresh-tile", Some(&token),
+        &json!({"dashboard_id": board.id, "worksheet_id": ws.id}))).await;
+    assert_eq!(status, 400);
+    assert!(error["error"].as_str().unwrap().contains("tile result exceeds"));
+    assert!(error["cost_record"]["seq"].is_number());
+    let path = format!("/api/dashboards/{}", board.id);
+    let (status, opened) = http_json(addr, &req("GET", &path, Some(&token), &json!({}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(opened["tiles"][0]["id"], ws.id);
+    assert!(opened["tiles"][0]["latest_result"].is_null());
+    server.abort();
+    fx.teardown().await
+}
