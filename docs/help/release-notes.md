@@ -5,6 +5,7 @@
 ### Fixed
 
 - When a step in a `WITH` query reuses a table name, earlier steps now read the right table.
+- If storage was unavailable during the first query after a restart, your workspace could lose access to its tables until another restart. You can now retry the query as soon as storage recovers.
 
 ## December 30, 2026
 
