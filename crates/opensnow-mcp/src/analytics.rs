@@ -1,4 +1,4 @@
-use opensnow_control::analytics::{Dashboard, DashboardTile};
+use opensnow_control::analytics::{serialize_tile_result, validate_tile_count, Dashboard, DashboardTile};
 use serde_json::{json, Value};
 
 use crate::local::LocalDb;
@@ -60,6 +60,7 @@ impl LocalDb {
 
     pub async fn save_dashboard(&self, id: Option<&str>, name: &str, worksheet_ids: &[String]) -> Result<Dashboard, BoxError> {
         let name = opensnow_control::analytics::dashboard_name(name)?;
+        validate_tile_count(worksheet_ids.len())?;
         let ids = serde_json::to_string(worksheet_ids)?;
         let count = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM opensnow_worksheets WHERE id IN (SELECT value FROM json_each(?))",
@@ -100,7 +101,7 @@ impl LocalDb {
         data["refreshed_at"] = json!(now);
         sqlx::query(
             "UPDATE opensnow_worksheets SET latest_tile_result = ? WHERE id = ? AND sql_text = ?",
-        ).bind(data.to_string()).bind(worksheet_id).bind(&sql).execute(&self.metadata).await?;
+        ).bind(serialize_tile_result(&data)?).bind(worksheet_id).bind(&sql).execute(&self.metadata).await?;
         Ok(data)
     }
 

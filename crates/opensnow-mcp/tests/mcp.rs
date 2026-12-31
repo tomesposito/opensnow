@@ -410,7 +410,13 @@ async fn local_analytics_uses_catalog_metadata_after_reopen() -> TestResult {
     let temp = tempfile::tempdir()?;
     let db = LocalDb::open(temp.path(), None).await?;
     let worksheet = db.save_worksheet(None, "Events", "SELECT 1 AS x, 2 AS y").await?;
-    let dashboard = db.save_dashboard(None, "Overview", std::slice::from_ref(&worksheet)).await?;
+    let too_many = vec![worksheet.clone(); opensnow_control::analytics::MAX_TILES_PER_DASHBOARD + 1];
+    let error = db.save_dashboard(None, "Too many", &too_many).await.unwrap_err();
+    assert!(error.to_string().contains("at most 24 tiles"));
+    let large = db.save_worksheet(None, "Large", "SELECT repeat('x', 1048576)").await?;
+    let dashboard = db.save_dashboard(None, "Overview", &[worksheet.clone(), large.clone()]).await?;
+    let error = db.refresh_dashboard_tile(&dashboard.id, &large).await.unwrap_err();
+    assert!(error.to_string().contains("tile result exceeds"), "{error}");
     let result = db.refresh_dashboard_tile(&dashboard.id, &worksheet).await?;
     let server = McpServer::local(db);
     let spec = json!({"mark": "point", "encoding": {
@@ -429,6 +435,8 @@ async fn local_analytics_uses_catalog_metadata_after_reopen() -> TestResult {
     assert_eq!(detail["tiles"][0]["id"], worksheet);
     assert_eq!(detail["tiles"][0]["chart_spec"], spec);
     assert_eq!(detail["tiles"][0]["latest_result"], result);
+    assert_eq!(detail["tiles"][1]["id"], large);
+    assert!(detail["tiles"][1]["latest_result"].is_null());
     Ok(())
 }
 
