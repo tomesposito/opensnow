@@ -2,7 +2,7 @@
 
 For anyone who runs the same worksheets again and wants to see their results together on one page and refresh them all at once.
 
-A dashboard is a page of tiles. Each tile is one saved worksheet. Opening the dashboard runs every tile, so the page always starts with fresh results.
+A dashboard is a page of tiles. Each tile is one saved worksheet. Opening the dashboard starts a refresh.
 
 ## 1. Save the worksheets first
 
@@ -15,7 +15,7 @@ A dashboard can only use saved worksheets.
 
 ## 2. Create the dashboard
 
-You can start in either place.
+A dashboard can hold at most 24 tiles. You can start in either place.
 
 From a worksheet:
 
@@ -38,12 +38,14 @@ The list shows each of your dashboards with its tile count. After a dashboard ha
 ## 3. Read and refresh the dashboard
 
 1. Select **Open** on the dashboard.
-2. Wait while the tiles run. Opening a dashboard runs every tile.
+2. Wait while the tiles refresh in order.
 3. Read each tile. A tile with a chart shows the chart. A tile without one shows its results as a table. The line under each tile shows when it refreshed and what that run cost.
 
 ![A dashboard with two tiles: a bar chart of revenue by region and a table of orders, each with its refresh time and cost](images/dashboards/02-dashboard.png)
 
-To update the page, select **Refresh all**. Every tile runs again. To update one tile only, select **Refresh** on that tile.
+To update the page, select **Refresh all**. To update one tile only, select **Refresh** on that tile.
+
+When you open a dashboard or select **Refresh all**, the refresh stops after the combined results reach 100,000 rows or 8 MiB. You keep the results of the tiles that ran. Each remaining tile says “dashboard refresh budget exceeded: this tile did not run.” You pay nothing for skipped tiles. Select **Refresh** on a skipped tile to run it on its own.
 
 Each refresh runs the worksheet as it is saved now. If you changed the query or the chart on the worksheet, the tile picks up the change on the next refresh.
 
@@ -59,11 +61,13 @@ To remove the dashboard, select **Delete dashboard** in the same form and confir
 
 ## 5. If a tile fails
 
+If a single result is larger than 1 MiB, the tile fails to refresh. Try returning fewer rows or columns.
+
 A tile that fails keeps its last good result and says so. The line under the tile shows the cost of the failed run when one was recorded. Fix the worksheet, then select **Refresh** on the tile.
 
 Dashboards are yours. They belong to your sign-in in your workspace, and other people in the workspace do not see them. Each tile run costs the same as running that worksheet on its own. See the guide below for how the cost line works.
 
-Last updated December 28, 2026
+Last updated December 31, 2026
 
 ## Related articles
 

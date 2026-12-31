@@ -5,6 +5,26 @@ use sqlx::Row;
 use crate::store::{worksheet_from_row, WORKSHEET_COLS};
 use crate::{ControlError, ControlPlane, Result, TokenScope, WorksheetRecord};
 
+/// Limit query fan-out on newly saved dashboards without blocking older ones.
+pub const MAX_TILES_PER_DASHBOARD: usize = 24;
+/// Bound the cached JSON loaded for each worksheet when a dashboard opens.
+pub const MAX_TILE_RESULT_BYTES: usize = 1_048_576;
+
+pub fn validate_tile_count(count: usize) -> Result<()> {
+    if count > MAX_TILES_PER_DASHBOARD {
+        return Err(ControlError::InvalidInput(format!("a dashboard can have at most {MAX_TILES_PER_DASHBOARD} tiles")));
+    }
+    Ok(())
+}
+
+pub fn serialize_tile_result(result: &Value) -> Result<String> {
+    let serialized = result.to_string();
+    if serialized.len() > MAX_TILE_RESULT_BYTES {
+        return Err(ControlError::InvalidInput("tile result exceeds 1 MiB. Return fewer rows or columns.".into()));
+    }
+    Ok(serialized)
+}
+
 const V5_SCHEMA: &str = "https://vega.github.io/schema/vega-lite/v5.json";
 
 /// Accept the unit charts this slice draws from worksheet results.
@@ -119,6 +139,7 @@ impl ControlPlane {
     pub async fn save_dashboard(&self, token: &str, id: Option<&str>, name: &str, worksheet_ids: &[String]) -> Result<Dashboard> {
         let owner = self.authenticate_token(token).await?;
         let name = dashboard_name(name)?;
+        validate_tile_count(worksheet_ids.len())?;
         let mut tx = self.store().pool().begin().await?;
         let worksheets = sqlx::query_scalar::<_, String>(
             "SELECT id FROM worksheets WHERE tenant_id = $1 AND user_id = $2 AND id = ANY($3) ORDER BY id FOR KEY SHARE",
@@ -175,6 +196,7 @@ impl ControlPlane {
 
     pub async fn save_tile_result(&self, token: &str, worksheet: &WorksheetRecord, result: &Value, seq: u64) -> Result<()> {
         let owner = self.authenticate_token(token).await?;
+        serialize_tile_result(result)?;
         sqlx::query(
             "UPDATE worksheets SET latest_tile_result = $5 WHERE tenant_id = $1 AND user_id = $2 AND id = $3
              AND sql_text = $4 AND COALESCE((latest_tile_result #>> '{outcome,cost_record_seq}')::bigint, 0) < $6",
