@@ -364,7 +364,9 @@ mod tests {
         assert_eq!(account.matches("src=\"images/account/").count(), 2);
         let board = html("/help/build-a-dashboard").await;
         assert!(board.contains("<h1>Build a dashboard from your worksheets</h1>"));
-        assert!(board.contains("Last updated December 28, 2026"));
+        assert!(board.contains("Last updated December 31, 2026"));
+        assert!(board.contains("at most 24 tiles"));
+        assert!(board.contains("this tile did not run"));
         assert_eq!(board.matches("src=\"images/dashboards/").count(), 3);
         let sheets = html("/help/work-with-worksheets").await;
         assert!(sheets.contains("<h1>Save, find, and reuse your queries in worksheets</h1>"));
