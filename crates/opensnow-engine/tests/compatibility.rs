@@ -641,3 +641,127 @@ async fn timezone_functions_pending_decision() {
         assert!(err.to_string().contains("Invalid function"), "{err}");
     }
 }
+
+#[tokio::test]
+async fn date_columns_and_nulls() {
+    let batch = query(
+        "SELECT DATEADD(day, n, d), DATEDIFF(month, d, DATE '2024-03-01'),
+                YEAR(d), DAYNAME(d), ADD_MONTHS(d, n), TIME_SLICE(d, n, 'month'),
+                DATE_FROM_PARTS(2024, n, 1), TIME_FROM_PARTS(n, 0, 0)
+         FROM (VALUES (1, DATE '2024-01-31'), (2, DATE '2024-02-29'), (NULL, NULL)) t(n,d)
+         ORDER BY n NULLS LAST",
+    )
+    .await;
+    assert_eq!(batch.column(0).data_type(), &DataType::Date32);
+    assert_eq!(batch.column(1).data_type(), &DataType::Int64);
+    assert_eq!(batch.column(5).data_type(), &DataType::Date32);
+    for (row, values) in [
+        [
+            "2024-02-01",
+            "2",
+            "2024",
+            "Wed",
+            "2024-02-29",
+            "2024-01-01",
+            "2024-01-01",
+            "01:00:00",
+        ],
+        [
+            "2024-03-02",
+            "1",
+            "2024",
+            "Thu",
+            "2024-04-30",
+            "2024-01-01",
+            "2024-02-01",
+            "02:00:00",
+        ],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (col, expected) in values.iter().enumerate() {
+            assert_eq!(
+                array_value_to_string(batch.column(col), row).unwrap(),
+                *expected
+            );
+        }
+    }
+    assert!(batch.columns().iter().all(|a| a.is_null(2)));
+}
+
+#[tokio::test]
+async fn tenant_sql_only_normalizes_unit_arguments() {
+    use opensnow_engine::{EngineService, ResourceGroup};
+    let mut service = EngineService::new();
+    service
+        .register_tenant("dates", ResourceGroup::default())
+        .unwrap();
+    let sql = "WITH dates AS (SELECT DATE '2024-01-31' AS day)
+               SELECT DATEADD(DAY, 1, day), day, 'DATEADD(day, 1, day)' FROM dates";
+    let result = service.execute("dates", sql).await.unwrap();
+    let [batch] = result.batches.as_slice() else {
+        panic!("expected one batch")
+    };
+    for (i, expected) in ["2024-02-01", "2024-01-31", "DATEADD(day, 1, day)"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            array_value_to_string(batch.column(i), 0).unwrap(),
+            *expected
+        );
+    }
+    assert!(session().unwrap().sql("SELECT day").await.is_err());
+}
+
+#[tokio::test]
+async fn conversions_with_mixed_rows() {
+    let batch = query(
+        "SELECT TRY_TO_DATE(d, f), TRY_TO_TIMESTAMP(d, f), TRY_TO_TIME(t)
+         FROM (VALUES (1, '29/02/2024', 'DD/MM/YYYY', '09:02:00'),
+                      (2, '31/02/2024', 'DD/MM/YYYY', 'bad'),
+                      (3, '2025-01-02', '%Y-%m-%d', '23:59'),
+                      (4, NULL, 'YYYY-MM-DD', NULL)) x(n,d,f,t)
+         ORDER BY n",
+    )
+    .await;
+    assert_eq!(batch.num_rows(), 4);
+    for (i, (first, third)) in [
+        ("2024-02-29", "2025-01-02"),
+        ("2024-02-29T00:00:00", "2025-01-02T00:00:00"),
+        ("09:02:00", "23:59:00"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let col = batch.column(i);
+        assert_eq!(array_value_to_string(col, 0).unwrap(), *first);
+        assert_eq!(array_value_to_string(col, 2).unwrap(), *third);
+        assert!(col.is_null(1) && col.is_null(3));
+    }
+    probe(
+        "TRY_TO_DATE('15/03/2024', 'DD/MM/YYYY'),
+           TRY_TO_TIME('08-30-45', 'HH24-MI-SS'),
+           TRY_TO_TIMESTAMP('15/03/2024', NULL), TRY_TO_DATE(NULL, 'YYYY')",
+        &[Some("2024-03-15"), Some("08:30:45"), None, None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn strict_conversions_still_error() {
+    for expr in [
+        "TO_DATE('bad')",
+        "TO_TIME('bad')",
+        "TO_TIMESTAMP('bad')",
+        "TO_TIMESTAMP('31/02/2024', 'DD/MM/YYYY')",
+    ] {
+        let df = session()
+            .unwrap()
+            .sql(&format!("SELECT {expr}"))
+            .await
+            .unwrap();
+        assert!(df.collect().await.is_err(), "{expr}");
+    }
+}

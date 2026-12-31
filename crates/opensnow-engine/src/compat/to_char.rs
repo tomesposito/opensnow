@@ -63,14 +63,14 @@ fn date_models(args: &[ArrayRef]) -> Result<ArrayRef> {
     let mut result = StringBuilder::new();
     for model in as_string_array(&args[0])? {
         match model {
-            Some(model) => result.append_value(date_model(model)?),
+            Some(model) => result.append_value(date_model(model, "TO_CHAR")?),
             None => result.append_null(),
         }
     }
     Ok(Arc::new(result.finish()))
 }
 
-fn date_model(model: &str) -> Result<String> {
+pub(super) fn date_model(model: &str, function: &str) -> Result<String> {
     // Keep native strftime models working. Match longer tokens first.
     if model.contains('%') {
         return Ok(model.to_owned());
@@ -96,7 +96,7 @@ fn date_model(model: &str) -> Result<String> {
     while let Some(c) = rest.chars().next() {
         if c == '"' {
             let Some((literal, tail)) = rest[1..].split_once('"') else {
-                return exec_err!("Unterminated literal in TO_CHAR date model: {model}");
+                return exec_err!("Unterminated literal in {function} date model: {model}");
             };
             out.push_str(literal);
             rest = tail;
@@ -110,7 +110,7 @@ fn date_model(model: &str) -> Result<String> {
             out.push_str(replacement);
             rest = &rest[token.len()..];
         } else {
-            return exec_err!("Unsupported TO_CHAR date model: {model}");
+            return exec_err!("Unsupported {function} date model: {model}");
         }
     }
     Ok(out)
