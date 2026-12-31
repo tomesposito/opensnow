@@ -1,5 +1,11 @@
 # Release notes
 
+## December 31, 2026
+
+### Fixed
+
+- When a step in a `WITH` query reuses a table name, earlier steps now read the right table.
+
 ## December 30, 2026
 
 ### New

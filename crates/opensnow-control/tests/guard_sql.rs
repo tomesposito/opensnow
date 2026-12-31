@@ -136,6 +136,68 @@ fn cte_names_are_not_qualified_as_tables() {
     ));
 }
 
+const SHADOWING_QUERY: &str =
+    "WITH recent AS (SELECT id FROM events), events AS (SELECT id FROM recent) SELECT id FROM events";
+
+#[test]
+fn cte_names_become_visible_in_definition_order() {
+    let (rewritten, _) = guard_sql(NS, SHADOWING_QUERY).unwrap();
+    assert_eq!(
+        rewritten,
+        format!("WITH recent AS (SELECT id FROM ice.{NS}.events), events AS (SELECT id FROM recent) SELECT id FROM events")
+    );
+    assert!(denied(
+        "WITH recent AS (SELECT id FROM ice.tdeadbeefdeadbeef.events), events AS (SELECT id FROM recent) SELECT id FROM events"
+    ));
+
+    let (rewritten, _) = guard_sql(NS, "WITH x AS (SELECT id FROM x) SELECT id FROM x").unwrap();
+    assert_eq!(rewritten, format!("WITH x AS (SELECT id FROM ice.{NS}.x) SELECT id FROM x"));
+
+    let (rewritten, _) = guard_sql(
+        NS,
+        "WITH RECURSIVE r AS (SELECT id FROM events UNION ALL SELECT id FROM r) SELECT id FROM r",
+    ).unwrap();
+    assert_eq!(
+        rewritten,
+        format!("WITH RECURSIVE r AS (SELECT id FROM ice.{NS}.events UNION ALL SELECT id FROM r) SELECT id FROM r")
+    );
+}
+
+#[test]
+fn nested_queries_see_outer_names_but_not_later_recursive_definitions() {
+    let (rewritten, _) = guard_sql(
+        NS,
+        "WITH RECURSIVE r AS (SELECT id FROM (SELECT id FROM events) AS sub), events AS (SELECT id FROM (SELECT id FROM r) AS sub) SELECT id FROM events",
+    ).unwrap();
+    assert_eq!(
+        rewritten,
+        format!("WITH RECURSIVE r AS (SELECT id FROM (SELECT id FROM ice.{NS}.events) AS sub), events AS (SELECT id FROM (SELECT id FROM r) AS sub) SELECT id FROM events")
+    );
+}
+
+#[tokio::test]
+async fn earlier_definition_reads_tenant_table_shadowed_by_later_step() {
+    use arrow::array::Int64Array;
+    use opensnow_engine::{EngineService, ResourceGroup};
+
+    let mut service = EngineService::new();
+    service.register_tenant(NS, ResourceGroup::default()).unwrap();
+    service.execute(NS, "CREATE DATABASE ice").await.unwrap();
+    service.execute(NS, &format!("CREATE SCHEMA ice.{NS}")).await.unwrap();
+    for statement in ["CREATE TABLE events (id BIGINT NOT NULL)", "INSERT INTO events VALUES (7), (11)"] {
+        let (sql, _) = guard_sql(NS, statement).unwrap();
+        service.execute(NS, &sql).await.unwrap();
+    }
+
+    let (sql, _) = guard_sql(NS, SHADOWING_QUERY).unwrap();
+    let result = service.execute(NS, &sql).await.unwrap();
+    let mut ids: Vec<_> = result.batches.iter().flat_map(|batch| {
+        batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().iter()
+    }).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [Some(7), Some(11)]);
+}
+
 #[test]
 fn cte_scopes_cover_nested_repeated_and_joined_references() {
     // Issue #35 proof cases beyond the single final-query reference:
