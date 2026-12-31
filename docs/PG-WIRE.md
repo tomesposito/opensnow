@@ -6,10 +6,13 @@ Set `OPENSNOW_WAREHOUSE` to the warehouse directory. Its default is
 `opensnow-warehouse`. Add `--http 127.0.0.1:8080` to serve HTTP and
 PostgreSQL wire traffic in the same process with the same control plane.
 
-Use cleartext only on loopback for local testing. Set both
-`OPENSNOW_PG_TLS_CERT` and `OPENSNOW_PG_TLS_KEY` to PEM files for a
-production listener. The certificate file can include the certificate
-chain. Setting one without the other fails startup. A listener with TLS
+The server refuses to start without TLS on any non-loopback address,
+including `0.0.0.0` and `::`. For local testing, you can omit TLS on
+loopback addresses (`127.0.0.0/8` or `::1`).
+
+To enable TLS, set both `OPENSNOW_PG_TLS_CERT` and `OPENSNOW_PG_TLS_KEY`
+to PEM files. The certificate file can include the certificate chain.
+Setting one without the other fails startup. A listener with TLS
 configured requires clients to negotiate TLS before sending credentials.
 A listener without TLS rejects SSL negotiation, so clients requiring
 TLS fail to connect.
