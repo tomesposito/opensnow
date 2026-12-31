@@ -2,7 +2,7 @@
 
 This is the D-02 list. The core dialect is Postgres-compatible. A Snowflake compatibility layer sits on top. This document says which statements run, which run after a rewrite in that layer, and which do not run yet.
 
-The source is spike B3 (spikes/B3-dialect/FINDINGS.md). The spike ran 37 statements against DataFusion 50.3.0 with sqlparser 0.58.0. Each statement ran against fresh in-memory tables. Every statement from the spike appears below with the status the spike measured. The counts describe that original run. The SF14 correction below comes from the December 28, 2026 engine probes.
+The source is spike B3 (spikes/B3-dialect/FINDINGS.md). The spike ran 37 statements against DataFusion 50.3.0 with sqlparser 0.58.0. Each statement ran against fresh in-memory tables. Every statement from the spike appears below with the status the spike measured. The counts describe that original run. The [engine probes](../crates/opensnow-engine/tests/compatibility.rs) updated SF14 on December 28, 2026 and SF04 and SF05 on December 31, 2026.
 
 Two facts from the spike shape this list:
 
@@ -10,8 +10,8 @@ Two facts from the spike shape this list:
 - Standard SQL is solid, the Postgres core is close, and the Snowflake layer is a set of small fixes. Of 37 statements, 23 run as written, 7 run after a verified rewrite, and 7 sit in the named gaps.
 
 Later additions, verified outside the spike: MERGE and UPDATE with a
-FROM clause run through the storage writer since issue #18, using the
-SF04 and SF05 rewrites above where a workload statement needs them.
+FROM clause run through the storage writer since issue #18. The date functions
+below apply to query sessions. The writer still uses its own SQL context.
 The writer's grammar and limits are in docs/STORAGE.md (Slice 1.4,
 MERGE and UPDATE with FROM). They are not spike statements and do not
 change the counts above.
@@ -109,34 +109,26 @@ QUALIFY is the best surprise in the spike. It is a top Snowflake idiom and it co
 
 ## 2. Runs with a compat rewrite
 
-These are the spike’s rewrite targets. Execution alone did not verify the results. SF14 now runs directly in the engine. The other examples show manual rewrites. The rewrite target IDs (W01 and so on) are the spike's own test IDs in spikes/B3-dialect/sql/04-workarounds.sql and 05-workarounds2.sql.
+These are the original rewrite targets in spikes/B3-dialect/sql/04-workarounds.sql and 05-workarounds2.sql. SF04, SF05 and SF14 now run as written in opensnow query sessions. The remaining examples show manual rewrites.
 
 ### SF04  DATEADD
 
 ```sql
--- as written (fails: no dateadd function)
 SELECT DATEADD(day, 7, hire_date) AS plus_week FROM employees;
-
--- rewrite (W01, verified)
-SELECT hire_date + INTERVAL '7' DAY AS plus_week FROM employees;
 ```
 
-The argument order flips and the unit needs a mapping table. The spike verified the day form above. Other units follow the same shape and still need their own tests.
+Run this query as written. The compatibility layer recognizes both `day` and `'day'` and applies the count to the last argument. W01 was the spike's interval expression for this example. TIMEADD and TIMESTAMPADD use the same rules. Negative counts subtract. A DATE stays a date for units of a day or larger and becomes a timestamp for smaller units.
 
 ### SF05  DATEDIFF
 
 ```sql
--- as written (fails: no datediff function)
 SELECT DATEDIFF(day, hire_date, DATE '2025-01-01') AS days_diff FROM employees;
-
--- rewrite, interval form (W09, verified)
-SELECT DATE '2025-01-01' - hire_date AS diff FROM employees;
-
--- rewrite, numeric form (W10, verified)
-SELECT (EXTRACT(EPOCH FROM DATE '2025-01-01') - EXTRACT(EPOCH FROM hire_date)) / 86400 AS days_diff FROM employees;
+SELECT DATEDIFF(month, '2024-01-31', '2024-02-01') AS months_diff;
 ```
 
-Both rewrites are verified for the day unit only. Snowflake counts unit boundaries crossed, so month, quarter, and year need per-unit rules built on date_trunc. Those rules are planned, not verified. One warning from the spike: `date_diff` does not exist in DataFusion 50.3.0 either, so no rewrite may lean on it.
+Both queries now run as written. The second returns 1 because it crosses a month boundary. The result counts year, quarter, month, week, day, hour, minute or second boundaries and can be negative. Weeks start on Monday. TIMEDIFF and TIMESTAMPDIFF are aliases.
+
+W09 and W10 were the spike's day-only interval and numeric expressions. The [calendar implementation](../crates/opensnow-engine/src/compat/dates/calendar.rs) counts boundaries for each endpoint and subtracts the first count from the second. This also handles a one-second step across midnight and requires no `date_diff` function.
 
 ### SF12  ARRAY_CONSTRUCT
 
@@ -276,7 +268,7 @@ Parses under the Generic dialect, then the planner rejects it. It fails at parse
 
 The work falls in four buckets, in build order:
 
-1. Rewrite rules on the parsed AST: DATEADD, DATEDIFF per unit, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, FLATTEN over arrays, static PIVOT, the LATERAL pre-aggregation pattern, and the CLUSTER BY strip.
+1. Extend query rewrites to ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, FLATTEN over arrays, static PIVOT, the LATERAL pre-aggregation pattern and the CLUSTER BY strip.
 2. UDFs: `get_path` first, since both colon paths and the JSON side of FLATTEN depend on it, plus a JSON parse step if the storage layer does not hand over a native semi-structured value.
 3. Parser work: colon paths and AT time travel, plus Snowflake named-argument syntax (`input => value`) in general.
 4. Catalog and service layer: CLONE, snapshot resolution for time travel, and RETURNING and ON CONFLICT semantics for writable tables.

@@ -2,7 +2,7 @@
 
 This is the function-level companion to docs/COMPATIBILITY.md. That document covers 37 statements. This one covers functions: the Snowflake functions a migrating workload plausibly calls, and what opensnow does with each one today.
 
-Original measurement on December 26, 2026. Issue #60 cases rechecked on December 28, 2026. Engine under test: the shipped workspace at DataFusion 54.1.0 and sqlparser 0.62.0 (docs/PINNED-STACK.md). Snowflake behavior is taken from the official documentation at docs.snowflake.com, category pages and function pages, read the same day.
+Original measurement on December 26, 2026. Issue #60 cases rechecked on December 28, 2026. Issue #62 date and time cases rechecked on December 31, 2026. Engine under test: the shipped workspace at DataFusion 54.1.0 and sqlparser 0.62.0 (docs/PINNED-STACK.md). Snowflake behavior is taken from the official documentation at docs.snowflake.com, category pages and function pages, read the same day.
 
 ## How this was measured
 
@@ -15,9 +15,9 @@ Each probe pairs one Snowflake call, written the way a Snowflake user writes it,
 
 The probes ran below the SQL guard. That is the right layer for function coverage: the guard (guard_sql in crates/opensnow-control/src/service.rs) parses with the Generic dialect, qualifies table references, and rejects quoted identifiers, comments, and multi-statement input. It does not touch function calls, so a function that runs in the probe runs the same way through the guarded path, and a function the probe rejects is rejected there too.
 
-The [issue #60 probes](../crates/opensnow-engine/tests/compatibility.rs) run with `cargo test --workspace --test compatibility`. They use the same session factory, including its [function registrations and expression rewrites](../crates/opensnow-engine/src/compat/mod.rs). These function mappings apply to all opensnow query sessions, including PostgreSQL wire clients. The parser and ordinary operators retain their existing rules. The storage writer uses a separate context for mutations.
+The [issue #60 and #62 probes](../crates/opensnow-engine/tests/compatibility.rs) run with `cargo test --workspace --test compatibility`. They use the same session factory, including its [function registrations and expression rewrites](../crates/opensnow-engine/src/compat/mod.rs). These function mappings apply to all opensnow query sessions, including PostgreSQL wire clients. The parser and ordinary operators retain their existing rules. The storage writer uses a separate context for mutations.
 
-The DATEADD, DATEDIFF, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, FLATTEN over arrays and static PIVOT rewrites in [the statement list](COMPATIBILITY.md) remain manual. DIV0 now runs directly. Its old rewrite W05 executed but returned NULL for a zero divisor.
+DATEADD, DATEDIFF and DIV0 now run directly in query sessions. The ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, FLATTEN over arrays and static PIVOT rewrites in [the statement list](COMPATIBILITY.md) remain manual. DIV0 returns zero for a zero divisor. Its old rewrite W05 returned NULL.
 
 ## Status key
 
@@ -29,17 +29,17 @@ The DATEADD, DATEDIFF, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, FLATTEN over arrays an
 
 ## Counts
 
-The original inventory counts 408 functions across the categories below. The update moves ten differing functions and one gap (DIV0) to runs as written on the tested calls. Operators are counted separately. A passing probe covers the argument forms shown in the evidence column.
+The original inventory counts 408 functions across the categories below. Issue #60 moved ten differing functions and one gap (DIV0) to runs as written. Issue #62 moves another 38 gaps to runs as written and extends the tested forms of DATE_PART and TO_TIMESTAMP. Operators are counted separately. A passing probe covers the argument forms shown in the evidence column.
 
 | Status | Rows |
 | --- | --- |
-| Runs as written | 135 |
+| Runs as written | 173 |
 | Runs via rewrite | 3 |
 | Semantics differ | 0 |
-| Gap | 203 |
+| Gap | 165 |
 | Unverified | 67 |
 
-Most gaps are missing names where DataFusion has the same function under a Postgres name (string_agg for LISTAGG, approx_distinct for APPROX_COUNT_DISTINCT, ends_with for ENDSWITH). Those are cheap compat-layer work: a name registry and, for a few, argument reshaping. The expensive gaps are the semi-structured family, which needs a VARIANT story, and the date arithmetic family, which needs the rewrite layer built.
+Most gaps are missing names where DataFusion has the same function under a Postgres name (string_agg for LISTAGG, approx_distinct for APPROX_COUNT_DISTINCT, ends_with for ENDSWITH). Those are cheap compat-layer work: a name registry and, for a few, argument reshaping. The semi-structured family still needs a VARIANT type decision. Three date and time functions need time zone decisions.
 
 ## Issue #60 results
 
@@ -173,40 +173,49 @@ Source: Snowflake string and binary functions category page, minus its AI sectio
 
 ## Date and time functions
 
-Source: Snowflake date and time functions category page. 47 rows: 6 run, 41 gaps. This is the weakest common category, and it is the one migrants hit first.
+The [Snowflake date and time inventory](https://docs.snowflake.com/en/sql-reference/functions-date-time) has 47 entries. On the tested calls, 44 run as written and 3 remain gaps. The [session probes](../crates/opensnow-engine/tests/compatibility.rs) cover each name separately or alongside related calls.
 
 | Function | Status | Evidence |
 | --- | --- | --- |
-| DATE_FROM_PARTS | Gap | Invalid function 'date_from_parts'; DataFusion make_date exists under another name |
-| TIME_FROM_PARTS | Gap | Invalid function 'time_from_parts' |
-| TIMESTAMP_FROM_PARTS | Gap | Invalid function 'timestamp_from_parts' |
-| DATE_PART | Runs as written | month, dow, doy, quarter, week parts all match, including dow = 5 for Friday 2024-03-15 with Sunday as 0. One part name fails: 'epoch_seconds' (and the singular 'epoch_second' family spelling) is rejected; 'epoch' works |
-| EXTRACT | Runs as written | Statement PG13 in docs/COMPATIBILITY.md; EXTRACT(EPOCH FROM ...) verified there |
-| DAYNAME | Gap | Invalid function 'dayname' |
-| HOUR, MINUTE, SECOND | Gap | All three names invalid as functions; the values are reachable through DATE_PART |
-| LAST_DAY | Gap | Invalid function 'last_day' |
-| MONTHNAME | Gap | Invalid function 'monthname' |
-| NEXT_DAY | Gap | Invalid function 'next_day' |
-| PREVIOUS_DAY | Gap | Invalid function 'previous_day' |
-| YEAR, MONTH, DAY, DAYOFMONTH, DAYOFWEEK, DAYOFWEEKISO, DAYOFYEAR, WEEK, WEEKISO, QUARTER, YEAROFWEEK, YEAROFWEEKISO | Gap | Every standalone extraction function name is invalid (12 probes); all of these parts are reachable through DATE_PART, which runs |
-| ADD_MONTHS | Gap | Invalid function 'add_months' |
-| DATEADD | Gap | Invalid function 'dateadd', bare and quoted unit forms; documented rewrite W01 runs but no code performs it |
-| DATEDIFF | Gap | Invalid function 'datediff'; documented rewrites W09 and W10 run for the day unit but no code performs them, and the month, quarter, and year units need boundary counting rules that are planned, not verified (docs/COMPATIBILITY.md, SF05) |
-| TIMEADD, TIMESTAMPADD | Gap | Aliases of DATEADD; both names invalid |
-| TIMEDIFF, TIMESTAMPDIFF | Gap | Aliases of DATEDIFF; both names invalid |
-| MONTHS_BETWEEN | Gap | Invalid function 'months_between' |
+| DATE_FROM_PARTS | Runs as written | `DATE_FROM_PARTS(2024, 2, 29)` returns DATE 2024-02-29. See the range restriction below. |
+| TIME_FROM_PARTS | Runs as written | `TIME_FROM_PARTS(10, 30, 45)` gives 10:30:45. The optional fourth part is nanoseconds. |
+| TIMESTAMP_FROM_PARTS | Runs as written | Six numeric parts give 2024-03-15 10:30:45. A DATE and TIME pair preserves 123 nanoseconds. |
+| DATE_PART | Runs as written | `'epoch_second'` and `'epoch_seconds'` give the same value as `'epoch'`. Existing month, dow, doy, quarter and week parts still work. |
+| EXTRACT | Runs as written | PG13 in [the statement list](COMPATIBILITY.md). EPOCH and YEAR checked alongside DATE_PART. |
+| DAYNAME, MONTHNAME | Runs as written | 2024-03-15 gives Fri and Mar. |
+| HOUR, MINUTE, SECOND | Runs as written | 23:45:56.987 gives 23, 45 and 56. |
+| LAST_DAY | Runs as written | February 2024 ends on the 29th. Week, quarter and year ends for 2024-03-15 are March 17, March 31 and December 31. |
+| NEXT_DAY, PREVIOUS_DAY | Runs as written | From Friday 2024-03-15 the next Friday is March 22 and the previous Friday is March 8. Two letters suffice. |
+| YEAR, MONTH, DAY, DAYOFMONTH | Runs as written | 2024-03-15 gives 2024, 3, 15 and 15. |
+| DAYOFWEEK, DAYOFWEEKISO | Runs as written | Sunday 2024-03-17 gives 0 and 7. |
+| DAYOFYEAR, QUARTER | Runs as written | March 1 in 2024 is day 61. April 1 is in quarter 2. |
+| WEEK, YEAROFWEEK | Runs as written | 2021-01-01 is in week 53 of 2020 under the default week settings. |
+| WEEKISO, YEAROFWEEKISO | Runs as written | 2018-12-31 is in ISO week 1 of 2019. |
+| ADD_MONTHS | Runs as written | January 31 plus one month gives February 29 in 2024. February 29 plus one month gives March 31. January 30 minus one month gives December 30. |
+| DATEADD | Runs as written | `DATEADD(day, 7, DATE '2024-02-23')` gives March 1. `DATEADD('MONTH', -1, '2024-03-31')` gives February 29. Adding hours to a DATE returns a timestamp. |
+| DATEDIFF | Runs as written | `DATEDIFF(month, '2024-01-31', '2024-02-01')` gives 1. Probes cross year, quarter, month, week, day, hour, minute and second boundaries in a millisecond. |
+| TIMEADD, TIMESTAMPADD | Runs as written | One minute before 00:00:30 gives 23:59:30. One hour after January 31 at 23:59 gives February 1 at 00:59. |
+| TIMEDIFF, TIMESTAMPDIFF | Runs as written | 00:00:01.1 to 00:00:00.9 crosses -1 second boundary. 10:59:59 to 11:00:00 crosses 1 hour boundary. |
+| MONTHS_BETWEEN | Runs as written | March 31 minus February 29 gives 1. The fractional part uses the day and time difference over 31 days, except for matching days of month or two month ends. |
 | DATE_TRUNC | Runs as written | `DATE_TRUNC('month', DATE '2024-03-15')` returns DATE 2024-03-01. An hour truncation of a TIMESTAMP keeps its timestamp type. |
-| TIME_SLICE | Gap | Invalid function 'time_slice' |
-| CONVERT_TIMEZONE | Gap | Invalid function 'convert_timezone' |
-| TO_DATE | Runs as written | TO_DATE('2024-03-15') = 2024-03-15 |
-| DATE (function form) | Gap | DATE('2024-03-15') is an invalid function; the DATE '...' literal runs |
-| TO_TIME | Runs as written | TO_TIME('10:30:00') = 10:30:00 |
-| TIME (function form) | Gap | TIME('10:30:00') is an invalid function; the TIME '...' literal runs |
-| TO_TIMESTAMP | Runs as written | Base form runs. The format model form does not: TO_TIMESTAMP('15/03/2024', 'DD/MM/YYYY') errors instead of parsing (see TO_CHAR in the conversion section) |
-| TO_TIMESTAMP_LTZ, TO_TIMESTAMP_NTZ, TO_TIMESTAMP_TZ | Gap | All three variant names invalid; opensnow has no timestamp-with-time-zone type story yet |
-| TRY_TO_DATE | Gap | Invalid function 'try_to_date'; a failed conversion through TO_DATE errors instead of returning NULL |
-| TRY_TO_TIME | Gap | Invalid function 'try_to_time' |
-| TRY_TO_TIMESTAMP | Gap | Invalid function 'try_to_timestamp' |
+| TIME_SLICE | Runs as written | A 15-minute slice at 12:37:03 starts at 12:30. The four-month slice containing 2019-02-28 ends at 2019-05-01. Also checked pre-1970 and two-week slices. |
+| CONVERT_TIMEZONE | Gap | Both the two- and three-argument calls fail at planning. |
+| TO_DATE | Runs as written | Parses `'2024-03-15'` as a date. |
+| DATE (function form) | Runs as written | `DATE('2024-03-15')` gives 2024-03-15. |
+| TO_TIME | Runs as written | Parses `'10:30:00'` as a time. |
+| TIME (function form) | Runs as written | `TIME('10:30:00')` gives 10:30:00. |
+| TO_TIMESTAMP | Runs as written | `TO_TIMESTAMP('15/03/2024', 'DD/MM/YYYY')` gives midnight on March 15. A time model, a native `%d/%m/%Y` format and numeric seconds also work. |
+| TO_TIMESTAMP_NTZ | Runs as written | Both the plain value `'2024-03-15 10:30:00'` and a formatted date return a timestamp without a time zone. |
+| TO_TIMESTAMP_LTZ, TO_TIMESTAMP_TZ | Gap | Both names fail at planning. |
+| TRY_TO_DATE | Runs as written | 2024-02-29 parses. 2023-02-29, bad text and NULL give NULL. |
+| TRY_TO_TIME | Runs as written | 10:30:00 parses. Bad text and NULL give NULL. |
+| TRY_TO_TIMESTAMP | Runs as written | Plain timestamps and `DD/MM/YYYY` parse. Bad text, unsupported models and NULL give NULL. Valid rows survive a bad row in the same batch. |
+
+[Week rules](https://docs.snowflake.com/en/sql-reference/functions-date-time#calendar-weeks-and-weekdays) use Snowflake's defaults of 0 for both WEEK_START and WEEK_OF_YEAR_POLICY. Weeks start on Monday and week 1 contains January 4. Only these defaults are supported. [TIME_SLICE](https://docs.snowflake.com/en/sql-reference/functions/time_slice) aligns slices to January 1, 1970, or the preceding Monday for weeks. END is the start of the next slice.
+
+Constructors require valid parts. Month 13, day 32 and impossible dates raise errors here, even though [Snowflake accepts out-of-range parts](https://docs.snowflake.com/en/sql-reference/functions/date_from_parts). Date and time input models share [TO_CHAR's supported tokens](#to_char-formats). Timestamps use nanosecond precision and must fit the engine's timestamp range.
+
+Tom needs to decide how to represent local and offset timestamps, which time zone applies to a session and which time zone database supplies named zones and daylight saving rules. Until then CONVERT_TIMEZONE, TO_TIMESTAMP_LTZ and TO_TIMESTAMP_TZ remain unavailable.
 
 The alert scheduling functions on the category page (LAST_SUCCESSFUL_SCHEDULED_TIME, SCHEDULED_TIME) are excluded below: they describe Snowflake's own alert scheduler.
 
@@ -487,9 +496,9 @@ Source: Snowflake functions list, bitwise category. 6 rows, all gaps by name. Da
 The work falls in five buckets, in the order a migrant feels them:
 
 1. Resolve the two operator decisions in the issue #60 results before changing integer division or bracket indexing. Keep the function probes as regression tests.
-2. Build the rewrite layer the statement document already describes. DATEADD, DATEDIFF per unit, ARRAY_CONSTRUCT, OBJECT_CONSTRUCT, and FLATTEN over arrays have verified rewrite targets and no code. Building the layer also unlocks the alias names (TIMEADD, TIMEDIFF, and friends).
-3. Register the Snowflake names where DataFusion already has the function: string_agg for LISTAGG (with WITHIN GROUP argument shaping), approx_distinct, ends_with, starts_with, chr for CHAR, uuid for UUID_STRING, levenshtein for EDITDISTANCE, flatten for ARRAY_FLATTEN, array_intersect for ARRAY_INTERSECTION, the bitwise names, the _AGG aggregate names, VARIANCE spellings, TRUNCATE, and the extraction functions (YEAR, MONTH, DAY, and family) over DATE_PART. Each registration needs a probe of its own before it is claimed.
-4. The date arithmetic and conversion families as real functions: DATEADD and DATEDIFF with boundary counting, ADD_MONTHS with end-of-month rules, the FROM_PARTS constructors, the TRY_TO_ conversions that return NULL instead of erroring, and the TO_ numeric and boolean conversions.
+2. Extend the query rewrites to ARRAY_CONSTRUCT, OBJECT_CONSTRUCT and FLATTEN over arrays. The date arithmetic names and aliases already run in query sessions.
+3. Register the Snowflake names where DataFusion already has the function: string_agg for LISTAGG (with WITHIN GROUP argument shaping), approx_distinct, ends_with, starts_with, chr for CHAR, uuid for UUID_STRING, levenshtein for EDITDISTANCE, flatten for ARRAY_FLATTEN, array_intersect for ARRAY_INTERSECTION, the bitwise names, the _AGG aggregate names, VARIANCE spellings and TRUNCATE. Each registration needs a probe of its own before it is claimed.
+4. Decide time zone behavior for the three remaining date and time gaps. Numeric and boolean TO_ conversions also remain open.
 5. The semi-structured family, which is a type decision before it is a function list: PARSE_JSON, a VARIANT value to land in, GET_PATH and colon access over it, and the OBJECT_ family. Until that decision lands, JSON in opensnow is text and every function in that chain is a gap.
 
 ## Exclusions
