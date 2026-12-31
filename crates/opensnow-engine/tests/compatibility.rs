@@ -765,3 +765,44 @@ async fn strict_conversions_still_error() {
         assert!(df.collect().await.is_err(), "{expr}");
     }
 }
+
+#[tokio::test]
+async fn missing_minutes_and_typed_dates() {
+    probe(
+        "TO_TIMESTAMP('2024-11-11 13', 'YYYY-MM-DD HH24'),
+         TRY_TO_TIMESTAMP('2024-11-11 01 PM', 'YYYY-MM-DD HH12 AM'),
+         TO_TIMESTAMP_NTZ(DATE '2024-11-11'),
+         TRY_TO_TIMESTAMP(DATE '1500-01-01')",
+        &[
+            Some("2024-11-11T13:00:00"),
+            Some("2024-11-11T13:00:00"),
+            Some("2024-11-11T00:00:00"),
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn slice_width_must_be_a_whole_number() {
+    let df = session()
+        .unwrap()
+        .sql("SELECT TIME_SLICE(DATE '2024-01-01', 1.5, 'MONTH')")
+        .await
+        .unwrap();
+    let error = df.collect().await.unwrap_err();
+    assert!(error.to_string().contains("integer"), "{error}");
+}
+
+#[tokio::test]
+async fn untyped_nulls_in_temporal_arguments() {
+    probe(
+        "DAYOFWEEK(NULL), MONTHNAME(NULL), DATEADD(day, -1, NULL),
+         DATEDIFF(month, NULL, '2024-02-01'), ADD_MONTHS(NULL, 1),
+         LAST_DAY('2024-03-15', NULL), NEXT_DAY(NULL, 'Fri'),
+         MONTHS_BETWEEN('2024-03-01', NULL), TIME_SLICE(NULL, 10, 'minute'),
+         TIMESTAMP_FROM_PARTS(NULL, TIME '10:30:00')",
+        &[None; 10],
+    )
+    .await;
+}

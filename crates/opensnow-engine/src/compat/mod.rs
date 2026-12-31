@@ -72,9 +72,14 @@ impl FunctionRewrite for Functions {
                 let length = call.args.pop().unwrap();
                 call.args.push(self.length.call(vec![length]));
             }
+            ("to_timestamp", [arg]) if matches!(arg.get_type(schema)?, Date32 | Date64) => {
+                return Ok(Transformed::yes(
+                    conversions::strict(call.func).call(call.args),
+                ));
+            }
             ("to_timestamp" | "to_date" | "to_time", [_, _]) => {
                 return Ok(Transformed::yes(
-                    conversions::formatted(call.func).call(call.args),
+                    conversions::strict(call.func).call(call.args),
                 ));
             }
             ("date_part", [Expr::Literal(part, _), _])

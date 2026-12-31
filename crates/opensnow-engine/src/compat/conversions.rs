@@ -13,7 +13,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 
-use super::to_char::date_model;
+use super::{dates, to_char::date_model};
 
 pub(super) fn register(ctx: &SessionContext) {
     ctx.register_udf(datetime::to_date().as_ref().clone().with_aliases(["date"]));
@@ -25,8 +25,8 @@ pub(super) fn register(ctx: &SessionContext) {
     ctx.register_udf(conversion("try_to_time", datetime::to_time(), true));
 }
 
-pub(super) fn formatted(native: Arc<ScalarUDF>) -> ScalarUDF {
-    conversion("formatted_datetime", native, false)
+pub(super) fn strict(native: Arc<ScalarUDF>) -> ScalarUDF {
+    conversion("datetime_conversion", native, false)
 }
 
 fn conversion(name: &'static str, native: Arc<ScalarUDF>, tolerant: bool) -> ScalarUDF {
@@ -53,6 +53,14 @@ struct Conversion {
 impl Conversion {
     // A scalar model can be translated once and reused across the batch.
     fn convert(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let plain_timestamp = matches!(args.return_type(), DataType::Timestamp(_, None));
+        let input = args.args[0].data_type();
+        if plain_timestamp
+            && args.args.len() == 1
+            && matches!(input, DataType::Date32 | DataType::Date64)
+        {
+            return dates::timestamp(&args.args[0], None);
+        }
         if let Some(ColumnarValue::Scalar(model)) = args.args.get_mut(1) {
             if model.is_null() {
                 return Ok(ColumnarValue::Scalar(ScalarValue::try_from(
@@ -62,7 +70,11 @@ impl Conversion {
             let Some(Some(s)) = model.try_as_str() else {
                 return exec_err!("{} requires a string format model", self.name);
             };
-            *model = ScalarValue::Utf8(Some(date_model(s, self.native.name())?));
+            let format = date_model(s, self.native.name())?;
+            if plain_timestamp && input.is_string() && !s.contains('%') {
+                return dates::timestamp(&args.args[0], Some(&format));
+            }
+            *model = ScalarValue::Utf8(Some(format));
         }
         self.native.invoke_with_args(args)
     }

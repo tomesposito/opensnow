@@ -198,14 +198,14 @@ The [Snowflake date and time inventory](https://docs.snowflake.com/en/sql-refere
 | TIMEDIFF, TIMESTAMPDIFF | Runs as written | 00:00:01.1 to 00:00:00.9 crosses -1 second boundary. 10:59:59 to 11:00:00 crosses 1 hour boundary. |
 | MONTHS_BETWEEN | Runs as written | March 31 minus February 29 gives 1. The fractional part uses the day and time difference over 31 days, except for matching days of month or two month ends. |
 | DATE_TRUNC | Runs as written | `DATE_TRUNC('month', DATE '2024-03-15')` returns DATE 2024-03-01. An hour truncation of a TIMESTAMP keeps its timestamp type. |
-| TIME_SLICE | Runs as written | A 15-minute slice at 12:37:03 starts at 12:30. The four-month slice containing 2019-02-28 ends at 2019-05-01. Also checked pre-1970 and two-week slices. |
+| TIME_SLICE | Runs as written | The width must be a positive integer. A 15-minute slice at 12:37:03 starts at 12:30. The four-month slice containing 2019-02-28 ends at 2019-05-01. Also checked pre-1970 and two-week slices. |
 | CONVERT_TIMEZONE | Gap | Both the two- and three-argument calls fail at planning. |
 | TO_DATE | Runs as written | Parses `'2024-03-15'` as a date. |
 | DATE (function form) | Runs as written | `DATE('2024-03-15')` gives 2024-03-15. |
 | TO_TIME | Runs as written | Parses `'10:30:00'` as a time. |
 | TIME (function form) | Runs as written | `TIME('10:30:00')` gives 10:30:00. |
 | TO_TIMESTAMP | Runs as written | `TO_TIMESTAMP('15/03/2024', 'DD/MM/YYYY')` gives midnight on March 15. A time model, a native `%d/%m/%Y` format and numeric seconds also work. |
-| TO_TIMESTAMP_NTZ | Runs as written | Both the plain value `'2024-03-15 10:30:00'` and a formatted date return a timestamp without a time zone. |
+| TO_TIMESTAMP_NTZ | Runs as written | A plain timestamp, a formatted date and a DATE value all give timestamps without a time zone. A DATE starts at midnight. |
 | TO_TIMESTAMP_LTZ, TO_TIMESTAMP_TZ | Gap | Both names fail at planning. |
 | TRY_TO_DATE | Runs as written | 2024-02-29 parses. 2023-02-29, bad text and NULL give NULL. |
 | TRY_TO_TIME | Runs as written | 10:30:00 parses. Bad text and NULL give NULL. |
@@ -213,7 +213,7 @@ The [Snowflake date and time inventory](https://docs.snowflake.com/en/sql-refere
 
 [Week rules](https://docs.snowflake.com/en/sql-reference/functions-date-time#calendar-weeks-and-weekdays) use Snowflake's defaults of 0 for both WEEK_START and WEEK_OF_YEAR_POLICY. Weeks start on Monday and week 1 contains January 4. Only these defaults are supported. [TIME_SLICE](https://docs.snowflake.com/en/sql-reference/functions/time_slice) aligns slices to January 1, 1970, or the preceding Monday for weeks. END is the start of the next slice.
 
-Constructors require valid parts. Month 13, day 32 and impossible dates raise errors here, even though [Snowflake accepts out-of-range parts](https://docs.snowflake.com/en/sql-reference/functions/date_from_parts). Date and time input models share [TO_CHAR's supported tokens](#to_char-formats). Timestamps use nanosecond precision and must fit the engine's timestamp range.
+Constructors require valid parts. Month 13, day 32 and impossible dates raise errors here, even though [Snowflake accepts out-of-range parts](https://docs.snowflake.com/en/sql-reference/functions/date_from_parts). Date and time input models share [TO_CHAR's supported tokens](#to_char-formats). Timestamp results use nanosecond precision and must fit the engine's timestamp range. For date arithmetic on a text column, use `TO_DATE` first if the result should stay a date. A text column can also hold times, so the result otherwise uses a timestamp.
 
 Tom needs to decide how to represent local and offset timestamps, which time zone applies to a session and which time zone database supplies named zones and daylight saving rules. Until then CONVERT_TIMEZONE, TO_TIMESTAMP_LTZ and TO_TIMESTAMP_TZ remain unavailable.
 

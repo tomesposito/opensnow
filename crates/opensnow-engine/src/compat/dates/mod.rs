@@ -2,7 +2,10 @@ mod calendar;
 
 use std::sync::Arc;
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{
+    format::{parse, Parsed, StrftimeItems},
+    Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike,
+};
 use datafusion::{
     arrow::{
         array::{
@@ -144,11 +147,21 @@ impl ScalarUDFImpl for DateFunction {
     }
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // An Arrow NullArray has no physical validity bitmap, so is_null(row)
+        // alone cannot detect an untyped SQL NULL.
+        if args.args.iter().any(|a| a.data_type().is_null()) {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from(
+                args.return_type(),
+            )?));
+        }
         let count = args.args.len();
         for (i, arg) in args.args.iter_mut().enumerate() {
             let ty = match (self.name, i) {
                 ("time_from_parts", _) => Int64,
                 ("timestamp_from_parts", _) if count > 2 => Int64,
+                ("time_slice", 1) if !arg.data_type().is_integer() => {
+                    return exec_err!("TIME_SLICE requires an integer width");
+                }
                 ("dateadd" | "time_slice", 1) => Int64,
                 ("add_months", 1) => Float64,
                 _ if arg.data_type().is_string() => Utf8,
@@ -214,6 +227,38 @@ fn unit(a: &ArrayRef, row: usize) -> Result<Unit> {
 fn date_days(t: NaiveDateTime) -> i32 {
     // Chrono's entire date range fits in Arrow Date32.
     Unit::Day.index(t) as i32
+}
+
+// DataFusion falls back to the date alone when a format omits minutes,
+// losing a supplied hour. Fill only the missing clock fields for Snowflake
+// models. Native strftime input continues through DataFusion unchanged.
+pub(super) fn timestamp(value: &ColumnarValue, format: Option<&str>) -> Result<ColumnarValue> {
+    let input = if format.is_some() {
+        value.cast_to(&Utf8, None)?
+    } else {
+        value.clone()
+    };
+    make_scalar_function(
+        |args| {
+            output(args, &TIMESTAMP, |r| {
+                let Some(format) = format else {
+                    return temporal(&args[0], r, false);
+                };
+                let s = as_string_array(&args[0])?.value(r);
+                let mut parts = Parsed::new();
+                let invalid = |_| exec_datafusion_err!("Invalid timestamp for format {format}");
+                parse(&mut parts, s, StrftimeItems::new(format)).map_err(invalid)?;
+                if parts.hour_mod_12().is_none() {
+                    parts.set_hour(0).map_err(invalid)?;
+                }
+                if parts.minute().is_none() {
+                    parts.set_minute(0).map_err(invalid)?;
+                }
+                parts.to_naive_datetime_with_offset(0).map_err(invalid)
+            })
+        },
+        vec![],
+    )(&[input])
 }
 
 fn output(
