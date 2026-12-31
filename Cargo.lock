@@ -3551,6 +3551,7 @@ dependencies = [
 name = "opensnow-engine"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "datafusion",
  "futures",
  "rand 0.8.8",

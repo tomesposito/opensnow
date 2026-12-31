@@ -1,6 +1,9 @@
 //! Snowflake functions for opensnow sessions. Keep the parser, operators,
 //! and DataFusion's own contexts (including the storage writer) unchanged.
 mod arrays;
+mod dates;
+mod session;
+pub use session::QuerySession;
 mod strings;
 mod to_char;
 
@@ -24,6 +27,7 @@ use rand::Rng;
 
 pub(super) fn register(ctx: &mut SessionContext) -> Result<()> {
     arrays::register(ctx);
+    dates::register(ctx);
     ctx.register_udf(strings::concat());
     ctx.register_udf(div0());
     ctx.register_udf(to_char::udf());
@@ -65,6 +69,14 @@ impl FunctionRewrite for Functions {
             ("left" | "right", [_, _]) => {
                 let length = call.args.pop().unwrap();
                 call.args.push(self.length.call(vec![length]));
+            }
+            ("date_part", [Expr::Literal(part, _), _])
+                if part.try_as_str().flatten().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("epoch_second")
+                        || s.eq_ignore_ascii_case("epoch_seconds")
+                }) =>
+            {
+                call.args[0] = lit("epoch");
             }
             ("date_trunc", [_, value]) => {
                 let ty = value.get_type(schema)?;

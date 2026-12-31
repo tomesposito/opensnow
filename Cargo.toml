@@ -11,6 +11,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 datafusion = "=54.1.0"
 arrow = "=58.4.1"
+chrono = "=0.4.45"
 iceberg = "=0.11.0"
 iceberg-datafusion = "=0.11.0"
 iceberg-catalog-sql = "=0.11.0"
