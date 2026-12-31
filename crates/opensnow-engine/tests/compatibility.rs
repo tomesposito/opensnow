@@ -1,4 +1,4 @@
-//! Issue #60. Exercise the same session and SQL path as COMPATIBILITY-FUNCTIONS.md.
+//! Issues #60 and #62. Exercise the same session and SQL path as COMPATIBILITY-FUNCTIONS.md.
 use datafusion::arrow::{
     array::RecordBatch, datatypes::DataType, util::display::array_value_to_string,
 };
@@ -358,4 +358,286 @@ async fn positions_feed_slices_and_brackets() {
         &[Some("[1, 2, 3]"), Some("[2, 3]"), Some("20")],
     )
     .await;
+}
+
+// Each spelling has its own query so one missing name cannot hide another.
+macro_rules! date_probe {
+    ($name:ident, $expression:literal, $expected:literal) => {
+        #[tokio::test]
+        async fn $name() {
+            probe($expression, &[Some($expected)]).await;
+        }
+    };
+}
+
+date_probe!(dateadd, "DATEADD(day, 7, DATE '2024-02-23')", "2024-03-01");
+date_probe!(
+    quoted_dateadd,
+    "DATEADD('MONTH', -1, '2024-03-31')",
+    "2024-02-29"
+);
+date_probe!(datediff, "DATEDIFF(month, '2024-01-31', '2024-02-01')", "1");
+date_probe!(timeadd, "TIMEADD(minute, -1, TIME '00:00:30')", "23:59:30");
+date_probe!(
+    timediff,
+    "TIMEDIFF('second', TIME '00:00:01.1', TIME '00:00:00.9')",
+    "-1"
+);
+date_probe!(
+    timestampadd,
+    "TIMESTAMPADD(hour, 1, TIMESTAMP '2024-01-31 23:59:00')",
+    "2024-02-01T00:59:00"
+);
+date_probe!(
+    timestampdiff,
+    "TIMESTAMPDIFF(hour, TIMESTAMP '2024-01-01 10:59:59', TIMESTAMP '2024-01-01 11:00:00')",
+    "1"
+);
+date_probe!(add_months, "ADD_MONTHS('2024-01-31', 1)", "2024-02-29");
+
+#[tokio::test]
+async fn calendar_arithmetic() {
+    probe(
+        "ADD_MONTHS(DATE '2024-02-29', 1), DATEADD(month, 1, DATE '2024-02-29'),
+         ADD_MONTHS('2024-01-30', -1), ADD_MONTHS(TIMESTAMP '2024-04-30 15:02:03', -1),
+         DATEADD(year, 1, DATE '2024-02-29'), DATEADD(quarter, 2, DATE '2023-11-30'),
+         DATEADD('wk', -1, DATE '1970-01-01'), DATEADD(hour, -1, DATE '1970-01-01'),
+         DATEADD(second, 2, TIME '23:59:59.5')",
+        &[
+            Some("2024-03-31"),
+            Some("2024-03-29"),
+            Some("2023-12-30"),
+            Some("2024-03-31T15:02:03"),
+            Some("2025-02-28"),
+            Some("2024-05-30"),
+            Some("1969-12-25"),
+            Some("1969-12-31T23:00:00"),
+            Some("00:00:01.500"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn counts_boundaries_in_both_directions() {
+    probe(
+        "DATEDIFF(year, a, b), DATEDIFF('quarter', b, a), DATEDIFF(month, a, b),
+         DATEDIFF(week, a, b), DATEDIFF('day', b, a), DATEDIFF(hour, a, b),
+         DATEDIFF(minute, a, b), DATEDIFF(second, a, b),
+         DATEDIFF(week, '2024-01-01', '2024-01-07'),
+         DATEDIFF(day, DATE '2024-02-28', DATE '2024-03-01')
+         FROM (VALUES (TIMESTAMP '2023-12-31 23:59:59.999', TIMESTAMP '2024-01-01 00:00:00')) t(a,b)",
+        &[Some("1"),Some("-1"),Some("1"),Some("1"),Some("-1"),Some("1"),Some("1"),Some("1"),Some("0"),Some("2")],
+    ).await;
+}
+
+date_probe!(year, "YEAR(DATE '2024-03-15')", "2024");
+date_probe!(month, "MONTH('2024-03-15')", "3");
+date_probe!(day, "DAY(DATE '2024-03-15')", "15");
+date_probe!(
+    dayofmonth,
+    "DAYOFMONTH(TIMESTAMP '2024-03-15 12:00:01')",
+    "15"
+);
+date_probe!(dayofweek, "DAYOFWEEK(DATE '2024-03-17')", "0");
+date_probe!(dayofweekiso, "DAYOFWEEKISO(DATE '2024-03-17')", "7");
+date_probe!(dayofyear, "DAYOFYEAR(DATE '2024-03-01')", "61");
+date_probe!(quarter, "QUARTER(DATE '2024-04-01')", "2");
+// With WEEK_START and WEEK_OF_YEAR_POLICY at 0, week 1 contains January 4.
+date_probe!(week, "WEEK(DATE '2021-01-01')", "53");
+date_probe!(weekiso, "WEEKISO(DATE '2018-12-31')", "1");
+date_probe!(yearofweek, "YEAROFWEEK(DATE '2021-01-01')", "2020");
+date_probe!(yearofweekiso, "YEAROFWEEKISO(DATE '2018-12-31')", "2019");
+date_probe!(hour, "HOUR(TIME '23:45:56')", "23");
+date_probe!(minute, "MINUTE(TIMESTAMP '2024-03-15 23:45:56')", "45");
+date_probe!(second, "SECOND(TIME '23:45:56.987')", "56");
+
+date_probe!(
+    date_from_parts,
+    "DATE_FROM_PARTS(2024, 2, 29)",
+    "2024-02-29"
+);
+date_probe!(time_from_parts, "TIME_FROM_PARTS(10, 30, 45)", "10:30:45");
+date_probe!(
+    timestamp_from_parts,
+    "TIMESTAMP_FROM_PARTS(2024, 3, 15, 10, 30, 45)",
+    "2024-03-15T10:30:45"
+);
+date_probe!(
+    timestamp_from_pair,
+    "TIMESTAMP_FROM_PARTS(DATE '2024-03-15', TIME_FROM_PARTS(10, 30, 45, 123))",
+    "2024-03-15T10:30:45.000000123"
+);
+
+#[tokio::test]
+async fn invalid_parts_and_ranges() {
+    for expression in [
+        "DATE_FROM_PARTS(2024, 13, 1)",
+        "DATE_FROM_PARTS(2024, 1, 32)",
+        "DATE_FROM_PARTS(2023, 2, 29)",
+        "TIME_FROM_PARTS(24, 0, 0)",
+        "TIME_FROM_PARTS(0, 0, 0, -1)",
+        "TIMESTAMP_FROM_PARTS(2024, 1, 32, 0, 0, 0)",
+        "TIMESTAMP_FROM_PARTS(2024, 1, 1, 0, 0, 60)",
+        "TIME_SLICE(DATE '2024-01-01', 0, 'DAY')",
+        "NEXT_DAY('2024-03-15', 'x')",
+        "DATEADD('year', 9223372036854775807, DATE '2024-01-01')",
+        "DATEADD('day', 1, TIME '01:00:00')",
+    ] {
+        let df = session()
+            .unwrap()
+            .sql(&format!("SELECT {expression}"))
+            .await
+            .unwrap();
+        assert!(df.collect().await.is_err(), "{expression}");
+    }
+}
+
+date_probe!(dayname, "DAYNAME('2024-03-15')", "Fri");
+date_probe!(monthname, "MONTHNAME('2024-03-15')", "Mar");
+date_probe!(
+    last_day,
+    "LAST_DAY(TIMESTAMP '2024-02-01 10:00:00')",
+    "2024-02-29"
+);
+date_probe!(next_day, "NEXT_DAY('2024-03-15', 'Friday')", "2024-03-22");
+date_probe!(
+    previous_day,
+    "PREVIOUS_DAY('2024-03-15', ' fr')",
+    "2024-03-08"
+);
+date_probe!(
+    months_between,
+    "MONTHS_BETWEEN('2024-03-31', '2024-02-29')",
+    "1.0"
+);
+date_probe!(
+    time_slice,
+    "TIME_SLICE(TIMESTAMP '2024-02-15 12:37:03', 15, 'MINUTE')",
+    "2024-02-15T12:30:00"
+);
+
+#[tokio::test]
+async fn calendar_boundaries() {
+    probe(
+        "LAST_DAY(d, 'week'), LAST_DAY(d, 'quarter'), LAST_DAY(d, year),
+         NEXT_DAY(d, 'MO'), PREVIOUS_DAY(d, 'Tuesday'),
+         MONTHS_BETWEEN(TIMESTAMP '2024-04-15 12:00:00', d),
+         MONTHS_BETWEEN('2024-03-16', d) * 31,
+         MONTHS_BETWEEN(d, TIMESTAMP '2024-03-16 12:00:00') * 31
+         FROM (VALUES (DATE '2024-03-15')) t(d)",
+        &[
+            Some("2024-03-17"),
+            Some("2024-03-31"),
+            Some("2024-12-31"),
+            Some("2024-03-18"),
+            Some("2024-03-12"),
+            Some("1.0"),
+            Some("1.0"),
+            Some("-1.5"),
+        ],
+    )
+    .await;
+    probe(
+        "TIME_SLICE(DATE '2019-02-28', 4, 'MONTH', 'END'),
+         TIME_SLICE(DATE '1969-12-31', 15, 'year'),
+         TIME_SLICE(DATE '1970-01-11', 2, 'week'),
+         TIME_SLICE(TIMESTAMP '1969-12-31 23:59:59', 7, 'minute', 'start')",
+        &[
+            Some("2019-05-01"),
+            Some("1955-01-01"),
+            Some("1969-12-29"),
+            Some("1969-12-31T23:53:00"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_spellings_and_core_parts() {
+    probe(
+        "DATE_PART('epoch_seconds', ts) = DATE_PART('epoch', ts),
+         DATE_PART('EPOCH_SECOND', ts) = EXTRACT(EPOCH FROM ts),
+         DATE_PART('dow', DATE '2024-03-17'), EXTRACT(YEAR FROM ts)
+         FROM (VALUES (TIMESTAMP '1970-01-01 00:00:01')) t(ts)",
+        &[Some("true"), Some("true"), Some("0"), Some("1970")],
+    )
+    .await;
+}
+
+date_probe!(date_call, "DATE('2024-03-15')", "2024-03-15");
+date_probe!(time_call, "TIME('10:30:00')", "10:30:00");
+date_probe!(
+    timestamp_model,
+    "TO_TIMESTAMP('15/03/2024', 'DD/MM/YYYY')",
+    "2024-03-15T00:00:00"
+);
+date_probe!(
+    timestamp_ntz,
+    "TO_TIMESTAMP_NTZ('2024-03-15 10:30:00')",
+    "2024-03-15T10:30:00"
+);
+
+#[tokio::test]
+async fn timestamp_models_and_core_formats() {
+    probe(
+        "TO_TIMESTAMP('15-Mar-2024 22:14:30', 'DD-MON-YYYY HH24:MI:SS'),
+         TO_TIMESTAMP_NTZ('15/03/2024', 'DD/MM/YYYY'),
+         TO_TIMESTAMP('15/03/2024', '%d/%m/%Y'), TO_TIMESTAMP(1),
+         TO_DATE('2024-03-15'), TO_TIME('10:30:00')",
+        &[
+            Some("2024-03-15T22:14:30"),
+            Some("2024-03-15T00:00:00"),
+            Some("2024-03-15T00:00:00"),
+            Some("1970-01-01T00:00:01"),
+            Some("2024-03-15"),
+            Some("10:30:00"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn try_to_date() {
+    probe("TRY_TO_DATE('bad'), TRY_TO_DATE(NULL), TRY_TO_DATE('2024-02-29'), TRY_TO_DATE('2023-02-29')",
+          &[None, None, Some("2024-02-29"), None]).await;
+}
+
+#[tokio::test]
+async fn try_to_time() {
+    probe(
+        "TRY_TO_TIME('bad'), TRY_TO_TIME(NULL), TRY_TO_TIME('10:30:00')",
+        &[None, None, Some("10:30:00")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn try_to_timestamp() {
+    probe(
+        "TRY_TO_TIMESTAMP('bad'), TRY_TO_TIMESTAMP(NULL), TRY_TO_TIMESTAMP('2024-03-15 10:30:00'),
+           TRY_TO_TIMESTAMP('15/03/2024', 'DD/MM/YYYY'), TRY_TO_TIMESTAMP('oops', 'YYYY-Q')",
+        &[
+            None,
+            None,
+            Some("2024-03-15T10:30:00"),
+            Some("2024-03-15T00:00:00"),
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn timezone_functions_pending_decision() {
+    let ctx = session().unwrap();
+    for expression in [
+        "CONVERT_TIMEZONE('UTC', 'America/Denver', TIMESTAMP '2024-03-15 10:30:00')",
+        "CONVERT_TIMEZONE('UTC', TIMESTAMP '2024-03-15 10:30:00')",
+        "TO_TIMESTAMP_LTZ('2024-03-15 10:30:00')",
+        "TO_TIMESTAMP_TZ('2024-03-15 10:30:00+01:00')",
+    ] {
+        let err = ctx.sql(&format!("SELECT {expression}")).await.unwrap_err();
+        assert!(err.to_string().contains("Invalid function"), "{err}");
+    }
 }
