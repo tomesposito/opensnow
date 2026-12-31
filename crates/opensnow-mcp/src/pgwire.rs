@@ -5,6 +5,7 @@ mod sql;
 
 use std::collections::HashMap;
 use std::io::{self, BufReader};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -74,6 +75,19 @@ pub fn load_tls_config(cert: &Path, key: &Path) -> io::Result<ServerConfig> {
         .map_err(io::Error::other)
 }
 
+pub fn ensure_tls_for_listener(addr: SocketAddr, tls_configured: bool) -> io::Result<()> {
+    if !tls_configured && !addr.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "non-loopback PostgreSQL listener {addr} requires TLS. \
+                 Set OPENSNOW_PG_TLS_CERT and OPENSNOW_PG_TLS_KEY"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn serve_pg(
     listener: TcpListener,
     plane: Arc<ControlPlane>,
@@ -88,6 +102,7 @@ pub async fn serve_pg_with_limits(
     tls_config: Option<Arc<ServerConfig>>,
     limits: PgLimits,
 ) -> io::Result<()> {
+    ensure_tls_for_listener(listener.local_addr()?, tls_config.is_some())?;
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     loop {
         let (stream, _) = listener.accept().await?;
@@ -538,5 +553,36 @@ impl Session {
             portal.reply = Some(reply);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_allows_plaintext() {
+        for (ip, loopback) in [
+            ("127.0.0.1", true),
+            ("127.23.45.67", true),
+            ("::1", true),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("192.168.1.10", false),
+            ("2001:db8::1", false),
+        ] {
+            let addr = SocketAddr::new(ip.parse().unwrap(), 5434);
+            ensure_tls_for_listener(addr, true).unwrap();
+            if loopback {
+                ensure_tls_for_listener(addr, false).unwrap();
+            } else {
+                let error = ensure_tls_for_listener(addr, false).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                let message = error.to_string();
+                assert!(message.contains(&addr.to_string()));
+                assert!(message.contains("OPENSNOW_PG_TLS_CERT"));
+                assert!(message.contains("OPENSNOW_PG_TLS_KEY"));
+            }
+        }
     }
 }

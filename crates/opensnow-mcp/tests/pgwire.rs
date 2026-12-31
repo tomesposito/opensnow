@@ -1108,6 +1108,24 @@ async fn catalogs_are_tenant_scoped_and_unmetered() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wildcard_listener_requires_tls() -> TestResult {
+    let Some(fixture) = Fixture::start().await? else {
+        return Ok(());
+    };
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
+    let address = listener.local_addr()?;
+    let error = timeout(
+        Duration::from_secs(2),
+        serve_pg_with_limits(listener, fixture.plane.clone(), None, PgLimits::default()),
+    )
+    .await?
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains(&address.to_string()));
+    fixture.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_uses_a_verified_certificate() -> TestResult {
     let temp = tempfile::tempdir()?;
     let cert = temp.path().join("cert.pem");
@@ -1149,9 +1167,27 @@ async fn tls_uses_a_verified_certificate() -> TestResult {
         return Ok(());
     };
     let tenant = fixture.tenant("tenant_a").await?;
-    let listener = fixture
-        .listener(Some(Arc::new(load_tls_config(&cert, &key)?)))
-        .await?;
+    let bound = TcpListener::bind("0.0.0.0:0").await?;
+    let listener = Listener {
+        address: ([127, 0, 0, 1], bound.local_addr()?.port()).into(),
+        task: tokio::spawn(serve_pg_with_limits(
+            bound,
+            fixture.plane.clone(),
+            Some(Arc::new(load_tls_config(&cert, &key)?)),
+            PgLimits::default(),
+        )),
+    };
+
+    // A direct startup must fail before the server requests a password.
+    let mut plain = Client(TcpStream::connect(listener.address).await?);
+    let mut startup = 196608u32.to_be_bytes().to_vec();
+    for value in ["user", LOGIN, "database", "tenant_a", ""] {
+        push_string(&mut startup, value);
+    }
+    plain.send_startup(&startup).await?;
+    assert_error(&[plain.receive().await?], "28P01", "FATAL");
+    assert_eq!(plain.0.read(&mut [0]).await?, 0);
+
     let mut socket = Client(TcpStream::connect(listener.address).await?);
     assert_eq!(socket.request(80877103).await?, b'S');
     let mut roots = RootCertStore::empty();
