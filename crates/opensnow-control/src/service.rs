@@ -109,6 +109,12 @@ fn qualify_statement(namespace: &str, stmt: &mut sqlparser::ast::Statement, atta
     Ok(qualifier.shared)
 }
 
+#[derive(Default)]
+struct CteScope {
+    names: Vec<String>,
+    visible: usize,
+}
+
 /// AST visitor that qualifies each relation it reaches. CTE names in
 /// scope are left alone: a CTE reference names the query's own derived
 /// result, not a stored table, so qualifying it would point it at a
@@ -118,7 +124,7 @@ fn qualify_statement(namespace: &str, stmt: &mut sqlparser::ast::Statement, atta
 struct TableQualifier<'a> {
     namespace: &'a str,
     attaches: &'a [String],
-    cte_scopes: Vec<Vec<String>>,
+    cte_scopes: Vec<CteScope>,
     qualified: usize,
     shared: Vec<String>,
     error: Option<ControlError>,
@@ -132,7 +138,7 @@ impl TableQualifier<'_> {
 
     fn is_cte(&self, name: &str) -> bool {
         let lowered = name.to_ascii_lowercase();
-        self.cte_scopes.iter().any(|scope| scope.iter().any(|cte| *cte == lowered))
+        self.cte_scopes.iter().any(|scope| scope.names[..scope.visible].contains(&lowered))
     }
 }
 
@@ -147,16 +153,28 @@ impl VisitorMut for TableQualifier<'_> {
                 return self.fail("nested writes are not allowed".into()),
             _ => {}
         }
-        let names = match &query.with {
-            Some(with) => with.cte_tables.iter().map(|cte| cte.alias.name.value.to_ascii_lowercase()).collect(),
-            None => Vec::new(),
+        // sqlparser visits the WITH definitions as the first direct child
+        // queries, in order. RECURSIVE makes the current name visible too.
+        let scope = match &query.with {
+            Some(with) => CteScope {
+                names: with.cte_tables.iter().map(|cte| cte.alias.name.value.to_ascii_lowercase()).collect(),
+                visible: usize::from(with.recursive && !with.cte_tables.is_empty()),
+            },
+            None => CteScope::default(),
         };
-        self.cte_scopes.push(names);
+        self.cte_scopes.push(scope);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
         self.cte_scopes.pop();
+        // Advance only the immediate parent. Once all names are visible,
+        // subqueries in the main body have no effect.
+        if let Some(parent) = self.cte_scopes.last_mut() {
+            if parent.visible < parent.names.len() {
+                parent.visible += 1;
+            }
+        }
         ControlFlow::Continue(())
     }
 
