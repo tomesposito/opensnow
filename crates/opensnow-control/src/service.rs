@@ -286,17 +286,23 @@ impl ControlPlane {
         self.ai_store(&tenant.id).restore(runtime).await?;
         let last_seq = self.store.max_cost_seq(&tenant.id).await?;
         let group = WarehouseSizing::resource_group(tenant.sizing, tenant.cost_cap_units);
-        engine.register_tenant_with_cost_sequence(tenant.id.clone(), group, last_seq)?;
         let provider = IcebergCatalogProvider::try_new(self.storage.catalog.clone()).await
             .map_err(|e| ControlError::Storage(e.into()))?;
-        engine.context(&tenant.id)
-            .map_err(ControlError::from)?
-            .register_catalog("ice", Arc::new(provider));
-        runtime.register(engine.context(&tenant.id)?);
-        let registry = Registry::restore(self.attach_store(&tenant.id), engine.context(&tenant.id)?).await;
+        engine.register_tenant_with_cost_sequence(tenant.id.clone(), group, last_seq)?;
+        // Keep every fallible step after registration inside the rollback boundary.
+        let registry = async {
+            let context = engine.context(&tenant.id)?;
+            context.register_catalog("ice", Arc::new(provider));
+            runtime.register(context);
+            Registry::restore(self.attach_store(&tenant.id), context).await
+        }.await;
         match registry {
             Ok(registry) => { state.shares.insert(tenant.id.clone(), registry); Ok(()) },
-            Err(e) => { let _ = engine.unregister_tenant(&tenant.id); Err(e) }
+            Err(e) => {
+                let _ = engine.unregister_tenant(&tenant.id);
+                state.shares.remove(&tenant.id);
+                Err(e)
+            }
         }
     }
 

@@ -1,5 +1,6 @@
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{collections::{BTreeSet, HashMap}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Instant};
 use arrow::{array::{Int64Array, StringArray}, record_batch::RecordBatch};
+use iceberg::{Catalog, Namespace, NamespaceIdent, TableCommit, TableCreation, TableIdent, table::Table};
 use opensnow_control::{ControlError, ControlPlane, ControlStore, CostRecordStatus, Role, TenantStatus, TokenScope};
 use opensnow_storage::CatalogConfig;
 use sqlx::ConnectOptions;
@@ -418,6 +419,108 @@ async fn mutation_checks_cap_before_storage_runs() -> TestResult {
             Err(ControlError::CostCapExceeded)));
     }
     assert!(fx.plane.cost_records(&p.token).await?.is_empty());
+    fx.teardown().await
+}
+
+#[derive(Debug)]
+struct FlakyCatalog {
+    inner: Arc<dyn Catalog>,
+    armed: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Catalog for FlakyCatalog {
+    async fn list_namespaces(&self, parent: Option<&NamespaceIdent>) -> iceberg::Result<Vec<NamespaceIdent>> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            return Err(iceberg::Error::new(iceberg::ErrorKind::Unexpected, "injected transient catalog failure"));
+        }
+        self.inner.list_namespaces(parent).await
+    }
+
+    async fn create_namespace(&self, namespace: &NamespaceIdent, properties: HashMap<String, String>) -> iceberg::Result<Namespace> {
+        self.inner.create_namespace(namespace, properties).await
+    }
+
+    async fn get_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<Namespace> {
+        self.inner.get_namespace(namespace).await
+    }
+
+    async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
+        self.inner.namespace_exists(namespace).await
+    }
+
+    async fn update_namespace(&self, namespace: &NamespaceIdent, properties: HashMap<String, String>) -> iceberg::Result<()> {
+        self.inner.update_namespace(namespace, properties).await
+    }
+
+    async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
+        self.inner.drop_namespace(namespace).await
+    }
+
+    async fn list_tables(&self, namespace: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        self.inner.list_tables(namespace).await
+    }
+
+    async fn create_table(&self, namespace: &NamespaceIdent, creation: TableCreation) -> iceberg::Result<Table> {
+        self.inner.create_table(namespace, creation).await
+    }
+
+    async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+        self.inner.load_table(table).await
+    }
+
+    async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.drop_table(table).await
+    }
+
+    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.purge_table(table).await
+    }
+
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(table).await
+    }
+
+    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+        self.inner.rename_table(src, dest).await
+    }
+
+    async fn register_table(&self, table: &TableIdent, metadata_location: String) -> iceberg::Result<Table> {
+        self.inner.register_table(table, metadata_location).await
+    }
+
+    async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
+        self.inner.update_table(commit).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_retries_after_catalog_failure_on_restart() -> TestResult {
+    let Some(fx) = setup("retry").await? else { return Ok(()); };
+    let a = fx.plane.provision_tenant("tenant-a", "admin@a.test", "pass-a-admin", None, None, None).await?;
+    fx.plane.execute_authenticated(&a.token, "CREATE TABLE events (id BIGINT NOT NULL)").await?;
+    fx.plane.execute_authenticated(&a.token, "INSERT INTO events VALUES (1), (2)").await?;
+    assert_eq!(fx.plane.store().list_cost_records(&a.tenant.id).await?.len(), 2);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let storage = fx.storage.with_catalog(Arc::new(FlakyCatalog {
+        inner: fx.storage.catalog.clone(),
+        armed: armed.clone(),
+    })).await?;
+    let store = ControlStore::new(fx.plane.store().pool().clone());
+    let plane = ControlPlane::new(store, Arc::new(storage));
+    assert!(!plane.is_registered(&a.tenant.id).await);
+
+    armed.store(true, Ordering::SeqCst);
+    let query = "SELECT id FROM events";
+    let err = plane.execute_authenticated(&a.token, query).await.unwrap_err();
+    assert!(err.to_string().contains("injected transient catalog failure"), "{err}");
+    assert!(!plane.is_registered(&a.tenant.id).await);
+
+    let selected = plane.execute_authenticated(&a.token, query).await?;
+    assert_eq!(ids(&selected.batches), BTreeSet::from([1, 2]));
+    assert_eq!(selected.outcome.cost_record_seq, 3);
+    assert!(plane.is_registered(&a.tenant.id).await);
     fx.teardown().await
 }
 

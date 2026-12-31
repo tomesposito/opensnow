@@ -90,9 +90,7 @@ impl CatalogConfig {
             .uri(self.uri.clone()).sql_bind_style(style)
             .warehouse_location(warehouse.to_string_lossy().into_owned())
             .load(&self.name, HashMap::from([(SQL_CATALOG_PROP_SCHEMA_VERSION.into(), "V1".into())])).await?);
-        let context = SessionContext::new();
-        context.register_catalog("ice", Arc::new(IcebergCatalogProvider::try_new(catalog.clone()).await?));
-        Ok(StorageCatalog { catalog, context, warehouse })
+        StorageCatalog::from_catalog(catalog, warehouse).await
     }
 }
 
@@ -110,6 +108,17 @@ pub struct SnapshotInfo {
 }
 
 impl StorageCatalog {
+    /// Use a replacement catalog with a fresh SQL session over the same warehouse.
+    pub async fn with_catalog(&self, catalog: Arc<dyn Catalog>) -> Result<Self> {
+        Self::from_catalog(catalog, self.warehouse.clone()).await
+    }
+
+    async fn from_catalog(catalog: Arc<dyn Catalog>, warehouse: std::path::PathBuf) -> Result<Self> {
+        let context = SessionContext::new();
+        context.register_catalog("ice", Arc::new(IcebergCatalogProvider::try_new(catalog.clone()).await?));
+        Ok(StorageCatalog { catalog, context, warehouse })
+    }
+
     pub async fn create_namespace(&self, namespace: &NamespaceIdent) -> Result<()> {
         self.catalog.create_namespace(namespace, HashMap::new()).await?;
         self.refresh().await?;
