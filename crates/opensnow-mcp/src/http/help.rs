@@ -149,6 +149,7 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "worksheets/03-saved.png",
     "charts/01-editor.png",
     "charts/02-chart.png",
+    "charts/precision-note.png",
     "dashboards/01-list.png",
     "dashboards/02-dashboard.png",
     "dashboards/03-edit.png",
@@ -379,8 +380,8 @@ mod tests {
         assert_eq!(agent.matches("src=\"images/agent/").count(), 2);
         let chart = html("/help/add-a-chart").await;
         assert!(chart.contains("<h1>Add a chart to your results</h1>"));
-        assert!(chart.contains("Last updated December 29, 2026"));
-        assert_eq!(chart.matches("src=\"images/charts/").count(), 2);
+        assert!(chart.contains("Last updated December 31, 2026"));
+        assert_eq!(chart.matches("src=\"images/charts/").count(), 3);
         let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();

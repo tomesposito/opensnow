@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- [Charts](add-a-chart.md) now keep groups with different large numbers or decimals separate. If a chart rounds a value to draw it, a note tells you where to find the exact value.
 - The server now refuses to start on a network address without encryption for [BI tool connections](connect-bi-tool.md). This prevents passwords and tokens from being sent in the clear by mistake.
 - When a step in a `WITH` query reuses a table name, earlier steps now read the right table.
 - If storage was unavailable during the first query after a restart, your workspace could lose access to its tables until another restart. You can now retry the query as soon as storage recovers.

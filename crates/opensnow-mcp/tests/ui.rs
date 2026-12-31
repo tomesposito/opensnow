@@ -600,3 +600,12 @@ async fn ai_admin_and_worksheet_isolation() -> TestResult {
     server.abort();
     fx.teardown().await
 }
+
+#[test]
+fn chart_precision() {
+    let status = std::process::Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/chart-precision.mjs"))
+        .status()
+        .expect("run chart precision checks with Node.js");
+    assert!(status.success());
+}

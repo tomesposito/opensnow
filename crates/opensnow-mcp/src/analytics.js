@@ -25,6 +25,62 @@ function clearChart(container) {
   container.replaceChildren();
 }
 
+// Compare significant digits and powers of ten without rounding the input.
+// For example, 0.0000001200 and 1.2e-7 both normalize to 12e-8.
+function normalizedDecimal(value) {
+  const parts = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value);
+  if (!parts || !(parts[2] || parts[3])) return null;
+  const [, sign, whole, fraction = "", exponent = "0"] = parts;
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return "0";
+  const significant = digits.replace(/0+$/, "");
+  const power = Number(exponent) - fraction.length + digits.length - significant.length;
+  return (sign === "-" ? "-" : "") + significant + "e" + power;
+}
+
+function losesPrecision(value, number) {
+  if (/^[+-]?\d+$/.test(value)) return !Number.isSafeInteger(number);
+  if (value === String(number)) return false;
+  const original = normalizedDecimal(value);
+  // Non-numeric spellings such as inf and NaN are not rounded decimals.
+  return original !== null && original !== normalizedDecimal(String(number));
+}
+
+function chartData(spec, result) {
+  const display = structuredClone(spec);
+  const indexes = new Map(result.columns.map((column, i) => [column.name, i]));
+  const fields = new Map();
+  // A grouped bar shares its color definition with xOffset. Rewrite it once.
+  for (const field of new Set(Object.values(display.encoding))) {
+    if (!field.field) continue;
+    field.title ??= field.field;
+    const index = indexes.get(field.field);
+    if (index === undefined) {
+      field.field = "missing";
+      continue;
+    }
+    const numeric = (field.type ?? fieldType(result.columns[index])) === "quantitative";
+    field.field = (numeric ? "n" : "c") + index;
+    fields.set(field.field, { index, numeric });
+  }
+
+  let lossy = false;
+  const rows = result.rows.map((row) => {
+    const values = {};
+    for (const [key, { index, numeric }] of fields) {
+      const value = row[index];
+      if (numeric && value !== null) {
+        values[key] = Number(value);
+        lossy ||= losesPrecision(value, values[key]);
+      } else {
+        values[key] = value;
+      }
+    }
+    return values;
+  });
+  return { display, rows, lossy };
+}
+
 async function drawChart(container, spec, result) {
   clearChart(container);
   if (!result) {
@@ -37,20 +93,16 @@ async function drawChart(container, spec, result) {
   }
   const render = {};
   renderedCharts.set(container, render);
-  const fieldNames = new Map(result.columns.map((column, i) => [column.name, "c" + i]));
-  const rows = result.rows.map((row) => Object.fromEntries(result.columns.map((column, i) => {
-    const value = row[i];
-    return ["c" + i, fieldType(column) === "quantitative" && value !== null ? Number(value) : value];
-  })));
-  const display = structuredClone(spec);
-  for (const field of Object.values(display.encoding)) {
-    if (!field.field) continue;
-    field.title ??= field.field;
-    field.field = fieldNames.get(field.field) ?? "missing";
-  }
+  const { display, rows, lossy } = chartData(spec, result);
   const target = document.createElement("div");
   target.className = "chart-renderer";
   container.append(target);
+  if (lossy) {
+    const note = document.createElement("div");
+    note.className = "sub";
+    note.textContent = "This chart shows some values at reduced precision. The results table shows the exact values.";
+    container.append(note);
+  }
   try {
     const embed = await vegaEmbed(target, {
       ...display, data: { values: rows }, width: "container", height: 130,
