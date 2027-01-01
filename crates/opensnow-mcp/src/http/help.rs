@@ -34,6 +34,11 @@ const GROUPS: &[(&str, &[Guide])] = &[
             summary: "Fold a fresh set of rows into a table: update the matches, add the rest.",
             source: include_str!("../../../../docs/help/merge-rows.md"),
         }, Guide {
+            slug: "build-a-query-in-steps",
+            title: "Build a query step by step",
+            summary: "Name each part of a long query, read the parts in order, and run it as one statement.",
+            source: include_str!("../../../../docs/help/build-a-query-in-steps.md"),
+        }, Guide {
             slug: "check-snowflake-queries",
             title: "Check a Snowflake query in opensnow",
             summary: "Try examples for division, arrays, text, dates and random values.",
@@ -167,6 +172,8 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "tables/02-catalog.png",
     "merge/01-worksheet.png",
     "merge/02-catalog.png",
+    "steps/01-worksheet.png",
+    "steps/02-history.png",
     "account/01-sign-in.png",
     "account/02-cost-cap.png",
     "bi/01-catalog.png",
@@ -402,11 +409,16 @@ mod tests {
         assert!(merge.contains("<h1>Add or update rows in one statement</h1>"));
         assert!(merge.contains("Last updated January 1, 2027"));
         assert_eq!(merge.matches("src=\"images/merge/").count(), 2);
+        let steps = html("/help/build-a-query-in-steps").await;
+        assert!(steps.contains("<h1>Build a query step by step</h1>"));
+        assert!(steps.contains("Last updated January 1, 2027"));
+        assert!(steps.contains("WITH RECURSIVE"));
+        assert_eq!(steps.matches("src=\"images/steps/").count(), 2);
         let chart = html("/help/add-a-chart").await;
         assert!(chart.contains("<h1>Add a chart to your results</h1>"));
         assert!(chart.contains("Last updated December 31, 2026"));
         assert_eq!(chart.matches("src=\"images/charts/").count(), 3);
-        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart + &tables + &merge;
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart + &tables + &merge + &steps;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
