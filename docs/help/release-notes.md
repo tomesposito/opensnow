@@ -4,6 +4,7 @@
 
 ### New
 
+- [Add or update rows in one statement](merge-rows.md). Fold a fresh set of rows into a table you already have: matching rows are updated or removed, and new rows are added, all in one statement.
 - [Create a table and add your data](create-a-table.md). Build a table in a worksheet, add rows with one statement or from a query, and change or remove rows. The guide also says plainly what is not there yet: no file upload, and no way to delete a table or change its columns.
 
 ## December 31, 2026
