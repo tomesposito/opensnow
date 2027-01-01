@@ -29,6 +29,11 @@ const GROUPS: &[(&str, &[Guide])] = &[
             summary: "Build a table in a worksheet, add rows, and check them in the catalog.",
             source: include_str!("../../../../docs/help/create-a-table.md"),
         }, Guide {
+            slug: "merge-rows",
+            title: "Add or update rows in one statement",
+            summary: "Fold a fresh set of rows into a table: update the matches, add the rest.",
+            source: include_str!("../../../../docs/help/merge-rows.md"),
+        }, Guide {
             slug: "check-snowflake-queries",
             title: "Check a Snowflake query in opensnow",
             summary: "Try examples for division, arrays, text, dates and random values.",
@@ -160,6 +165,8 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "dashboards/03-edit.png",
     "tables/01-worksheet.png",
     "tables/02-catalog.png",
+    "merge/01-worksheet.png",
+    "merge/02-catalog.png",
     "account/01-sign-in.png",
     "account/02-cost-cap.png",
     "bi/01-catalog.png",
@@ -391,11 +398,15 @@ mod tests {
         assert!(tables.contains("<h1>Create a table and add your data</h1>"));
         assert!(tables.contains("Last updated January 1, 2027"));
         assert_eq!(tables.matches("src=\"images/tables/").count(), 2);
+        let merge = html("/help/merge-rows").await;
+        assert!(merge.contains("<h1>Add or update rows in one statement</h1>"));
+        assert!(merge.contains("Last updated January 1, 2027"));
+        assert_eq!(merge.matches("src=\"images/merge/").count(), 2);
         let chart = html("/help/add-a-chart").await;
         assert!(chart.contains("<h1>Add a chart to your results</h1>"));
         assert!(chart.contains("Last updated December 31, 2026"));
         assert_eq!(chart.matches("src=\"images/charts/").count(), 3);
-        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart + &tables;
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart + &tables + &merge;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;

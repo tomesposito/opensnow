@@ -80,6 +80,7 @@ Last updated January 1, 2027
 
 ## Related articles
 
+- [Add or update rows in one statement](merge-rows.md)
 - [Sign in and run your first query](get-started.md)
 - [Save, find, and reuse your queries in worksheets](work-with-worksheets.md)
 - [Connect to data someone shared with you](connect-shared-data.md)
