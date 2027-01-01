@@ -24,6 +24,11 @@ const GROUPS: &[(&str, &[Guide])] = &[
     (
         "Run a query",
         &[Guide {
+            slug: "create-a-table",
+            title: "Create a table and add your data",
+            summary: "Build a table in a worksheet, add rows, and check them in the catalog.",
+            source: include_str!("../../../../docs/help/create-a-table.md"),
+        }, Guide {
             slug: "check-snowflake-queries",
             title: "Check a Snowflake query in opensnow",
             summary: "Try examples for division, arrays, text, dates and random values.",
@@ -153,6 +158,8 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "dashboards/01-list.png",
     "dashboards/02-dashboard.png",
     "dashboards/03-edit.png",
+    "tables/01-worksheet.png",
+    "tables/02-catalog.png",
     "account/01-sign-in.png",
     "account/02-cost-cap.png",
     "bi/01-catalog.png",
@@ -380,11 +387,15 @@ mod tests {
         assert!(agent.contains("<h1>Connect your AI agent</h1>"));
         assert!(agent.contains("Last updated December 28, 2026"));
         assert_eq!(agent.matches("src=\"images/agent/").count(), 2);
+        let tables = html("/help/create-a-table").await;
+        assert!(tables.contains("<h1>Create a table and add your data</h1>"));
+        assert!(tables.contains("Last updated January 1, 2027"));
+        assert_eq!(tables.matches("src=\"images/tables/").count(), 2);
         let chart = html("/help/add-a-chart").await;
         assert!(chart.contains("<h1>Add a chart to your results</h1>"));
         assert!(chart.contains("Last updated December 31, 2026"));
         assert_eq!(chart.matches("src=\"images/charts/").count(), 3);
-        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart;
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart + &tables;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;
