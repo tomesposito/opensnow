@@ -1,5 +1,11 @@
 # Release notes
 
+## January 1, 2027
+
+### New
+
+- [Create a table and add your data](create-a-table.md). Build a table in a worksheet, add rows with one statement or from a query, and change or remove rows. The guide also says plainly what is not there yet: no file upload, and no way to delete a table or change its columns.
+
 ## December 31, 2026
 
 ### New
