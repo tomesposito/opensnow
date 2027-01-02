@@ -4,6 +4,7 @@
 
 ### New
 
+- [Combine data from two tables](combine-two-tables.md). Line up rows from two tables on the column they share, keep unmatched rows when you need them, and add up the combined result.
 - [Build a query step by step](build-a-query-in-steps.md). Split a long query into named steps, read each step from the next one, and run the whole thing as one statement with one cost. A step can even read itself to build a series of numbers.
 - [Add or update rows in one statement](merge-rows.md). Fold a fresh set of rows into a table you already have: matching rows are updated or removed, and new rows are added, all in one statement.
 - [Create a table and add your data](create-a-table.md). Build a table in a worksheet, add rows with one statement or from a query, and change or remove rows. The guide also says plainly what is not there yet: no file upload, and no way to delete a table or change its columns.
