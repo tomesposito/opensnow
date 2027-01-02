@@ -49,6 +49,11 @@ const GROUPS: &[(&str, &[Guide])] = &[
             summary: "Number each row inside its group, put the group total on every row, and keep only the top row.",
             source: include_str!("../../../../docs/help/rank-and-total-rows.md"),
         }, Guide {
+            slug: "filter-and-add-up-rows",
+            title: "Filter rows and add them up",
+            summary: "Keep the rows you want, fold them into groups, and keep only the groups that pass a test.",
+            source: include_str!("../../../../docs/help/filter-and-add-up-rows.md"),
+        }, Guide {
             slug: "check-snowflake-queries",
             title: "Check a Snowflake query in opensnow",
             summary: "Try examples for division, arrays, text, dates and random values.",
@@ -188,6 +193,8 @@ const IMAGES: &[(&str, &[u8])] = images!(
     "joins/02-catalog.png",
     "windows/01-worksheet.png",
     "windows/02-top-order.png",
+    "filter/01-worksheet.png",
+    "filter/02-grouped.png",
     "account/01-sign-in.png",
     "account/02-cost-cap.png",
     "bi/01-catalog.png",
@@ -440,11 +447,17 @@ mod tests {
         assert!(windows.contains("ROW_NUMBER()"));
         assert!(windows.contains("QUALIFY"));
         assert_eq!(windows.matches("src=\"images/windows/").count(), 2);
+        let filter = html("/help/filter-and-add-up-rows").await;
+        assert!(filter.contains("<h1>Filter rows and add them up</h1>"));
+        assert!(filter.contains("Last updated January 2, 2027"));
+        assert!(filter.contains("GROUP BY customer"));
+        assert!(filter.contains("HAVING SUM(total) &gt; 100"));
+        assert_eq!(filter.matches("src=\"images/filter/").count(), 2);
         let chart = html("/help/add-a-chart").await;
         assert!(chart.contains("<h1>Add a chart to your results</h1>"));
         assert!(chart.contains("Last updated December 31, 2026"));
         assert_eq!(chart.matches("src=\"images/charts/").count(), 3);
-        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart + &tables + &merge + &steps + &joins + &windows;
+        let pages = guide + &shared + &ai + &start + &account + &board + &sheets + &bi + &agent + &chart + &tables + &merge + &steps + &joins + &windows + &filter;
         for image in pages.split("src=\"").skip(1) {
             let url = image.split('"').next().unwrap();
             let response = request(&format!("/help/{url}"), "").await;

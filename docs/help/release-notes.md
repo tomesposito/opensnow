@@ -1,5 +1,11 @@
 # Release notes
 
+## January 2, 2027
+
+### New
+
+- [Filter rows and add them up](filter-and-add-up-rows.md). Keep only the rows that match your tests, fold rows into groups with counts and totals, and keep only the groups you want.
+
 ## January 1, 2027
 
 ### New
